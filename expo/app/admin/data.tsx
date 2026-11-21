@@ -33,9 +33,25 @@ import {
   adminUpdateIndividual,
   adminDeleteIndividual,
   adminAuditGenerationInversions,
+  adminAuditIntegritySummary,
+  adminAuditRoleConsistency,
+  adminHealRoleConsistency,
+  adminFixAllGenerationInversions,
+  adminHealMultiParentChildren,
+  adminAuditMultiFamilyChildren,
   type AdminIndividualRow,
   type GenerationInversionAuditRow,
+  type RoleConsistencyRow,
+  type MultiFamilyChildRow,
 } from '@/lib/supabase-rpc';
+
+/** Only true bad-link smells — not missing parents at tree edges. */
+const BAD_LINK_ISSUE_TYPES = new Set([
+  'broken_husband_fk',
+  'broken_wife_fk',
+  'stale_spouse_member_row',
+  'spouse_and_child_same_family',
+]);
 import { getCloudCounts, upsertFamilyInSupabase } from '@/lib/supabase-db';
 import {
   displayName,
@@ -43,7 +59,7 @@ import {
 } from '@/utils/family-admin';
 import { findGenerationInversions } from '@/utils/link-surgery';
 import { searchIndividuals } from '@/utils/gedcom-parser';
-import { gedcomIdVariants, lookupIndividual } from '@/utils/gedcom-id';
+import { exactGedcomId, gedcomIdVariants, lookupIndividual } from '@/utils/gedcom-id';
 import type { GedcomFamily, GedcomIndividual } from '@/types/genealogy';
 import PersonLinkSurgeryPanel from '@/components/PersonLinkSurgeryPanel';
 
@@ -161,6 +177,68 @@ export default function AdminDataScreen() {
   const [resyncingFamilyId, setResyncingFamilyId] = useState<string | null>(null);
   const [cloudInversions, setCloudInversions] = useState<GenerationInversionAuditRow[]>([]);
   const [loadingInversions, setLoadingInversions] = useState(false);
+  const [integrityCounts, setIntegrityCounts] = useState<Record<string, number> | null>(null);
+  const [integrityLocal, setIntegrityLocal] = useState<Record<string, number> | null>(null);
+  const [integrityRows, setIntegrityRows] = useState<RoleConsistencyRow[]>([]);
+  const [integrityError, setIntegrityError] = useState<string | null>(null);
+  const [integrityBusy, setIntegrityBusy] = useState(false);
+  const [integrityLoadedAt, setIntegrityLoadedAt] = useState<string | null>(null);
+  const [multiParentRows, setMultiParentRows] = useState<MultiFamilyChildRow[]>([]);
+
+  const scanLocalBadLinks = useCallback((data: NonNullable<typeof treeData>) => {
+    let spouseAndChild = 0;
+    data.families.forEach((fam) => {
+      for (const cid of fam.childrenIds ?? []) {
+        if (exactGedcomId(cid, fam.husbandId) || exactGedcomId(cid, fam.wifeId)) {
+          spouseAndChild += 1;
+        }
+      }
+    });
+    const inversions = findGenerationInversions(data);
+    return {
+      spouse_and_child_same_family: spouseAndChild,
+      generation_inversions: inversions.length,
+      parallel_parent_families: findDuplicateFamilyGroups(data).length,
+    };
+  }, []);
+
+  const loadIntegritySummary = useCallback(async () => {
+    setIntegrityBusy(true);
+    setIntegrityError(null);
+    if (treeData) setIntegrityLocal(scanLocalBadLinks(treeData));
+
+    const [summary, roles, multi] = await Promise.all([
+      adminAuditIntegritySummary(),
+      adminAuditRoleConsistency(),
+      adminAuditMultiFamilyChildren(),
+    ]);
+
+    if (summary.success && summary.counts) {
+      setIntegrityCounts(summary.counts);
+    } else {
+      setIntegrityCounts(null);
+      if (summary.error) setIntegrityError(summary.error);
+    }
+
+    if (roles.success) {
+      setIntegrityRows(
+        roles.rows.filter((r) => BAD_LINK_ISSUE_TYPES.has(r.issue_type)).slice(0, 40)
+      );
+      if (!summary.success) setIntegrityError(null);
+    } else if (roles.error) {
+      setIntegrityRows([]);
+      if (!summary.success) setIntegrityError(roles.error);
+    }
+
+    if (multi.success) {
+      setMultiParentRows(multi.rows.slice(0, 40));
+    } else {
+      setMultiParentRows([]);
+    }
+
+    setIntegrityLoadedAt(new Date().toLocaleTimeString());
+    setIntegrityBusy(false);
+  }, [treeData, scanLocalBadLinks]);
 
   const loadCloudCounts = useCallback(async () => {
     const counts = await getCloudCounts();
@@ -175,6 +253,7 @@ export default function AdminDataScreen() {
   const [localInversions, setLocalInversions] = useState<
     ReturnType<typeof findGenerationInversions>
   >([]);
+  const [localInversionTotal, setLocalInversionTotal] = useState(0);
   const [scanningIssues, setScanningIssues] = useState(false);
   const [familyHits, setFamilyHits] = useState<GedcomFamily[]>([]);
   const [familySearching, setFamilySearching] = useState(false);
@@ -191,11 +270,12 @@ export default function AdminDataScreen() {
     setCloudInversions(result.rows);
   }, []);
 
-  // Issues: never scan on the tap frame — defer so the tab can paint.
+  // Issues: paint first, then cheap dups, then O(n) indexed inversion scan.
   useEffect(() => {
     if (!isAdmin || tab !== 'issues' || !treeData) {
       if (tab !== 'issues') {
         setLocalInversions([]);
+        setLocalInversionTotal(0);
         setDuplicateGroups([]);
         setScanningIssues(false);
       }
@@ -204,16 +284,34 @@ export default function AdminDataScreen() {
     let cancelled = false;
     setScanningIssues(true);
     setLocalInversions([]);
+    setLocalInversionTotal(0);
     setDuplicateGroups([]);
-    // Two frames: paint the Issues tab first, then run the (now O(n)) scan.
+    void loadCloudInversions();
+    void loadIntegritySummary();
+
     const timer = setTimeout(() => {
+      try {
+        const dups = findDuplicateFamilyGroups(treeData);
+        if (cancelled) return;
+        setDuplicateGroups(dups);
+      } catch (e) {
+        console.warn('[AdminData] duplicate scan failed', e);
+      }
+      // Yield so Parallel Families paints before the inversion pass.
       requestAnimationFrame(() => {
+        if (cancelled) return;
         try {
-          const dups = findDuplicateFamilyGroups(treeData);
-          if (cancelled) return;
-          setDuplicateGroups(dups);
-          const inv = findGenerationInversions(treeData).slice(0, 100);
-          if (!cancelled) setLocalInversions(inv);
+          const started = Date.now();
+          const inv = findGenerationInversions(treeData);
+          if (__DEV__) {
+            console.log(
+              `[AdminData] inversion scan ${inv.length} rows in ${Date.now() - started}ms`
+            );
+          }
+          if (!cancelled) {
+            setLocalInversionTotal(inv.length);
+            setLocalInversions(inv.slice(0, 100));
+          }
         } catch (e) {
           console.warn('[AdminData] issues scan failed', e);
         } finally {
@@ -221,12 +319,218 @@ export default function AdminDataScreen() {
         }
       });
     }, 16);
-    void loadCloudInversions();
+
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [isAdmin, tab, treeData, loadCloudInversions]);
+  }, [isAdmin, tab, treeData, loadCloudInversions, loadIntegritySummary]);
+
+  const runHealRoleConsistency = useCallback(() => {
+    void (async () => {
+      setIntegrityBusy(true);
+      const preview = await adminHealRoleConsistency(true);
+      setIntegrityBusy(false);
+      if (!preview.success) {
+        Alert.alert('Heal unavailable', preview.error ?? 'Unknown error');
+        return;
+      }
+      const raw = preview.raw ?? {};
+      const h = Number(raw.would_clear_broken_husband_fk ?? 0);
+      const w = Number(raw.would_clear_broken_wife_fk ?? 0);
+      const stale = Number(raw.would_delete_stale_spouse_member_rows ?? 0);
+      const total = h + w + stale;
+      if (total === 0) {
+        const multi = integrityCounts?.children_in_multiple_families ?? 0;
+        Alert.alert(
+          'Nothing for this heal',
+          multi > 0
+            ? `No broken spouse FKs or stale spouse rows.\n\nYou still have ${multi} multi-parent kids — use “Heal multi-parent kids” for those.`
+            : 'No broken spouse FKs or stale husband/wife member rows.'
+        );
+        await loadIntegritySummary();
+        return;
+      }
+      Alert.alert(
+        'Heal role consistency',
+        [
+          `Clear broken husband FKs: ${h}`,
+          `Clear broken wife FKs: ${w}`,
+          `Delete stale spouse member rows: ${stale}`,
+          '',
+          'Does not merge people. Bare I### ≠ @I###@.',
+          'Does not fix generation inversions.',
+        ].join('\n'),
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: `Apply (${total})`,
+            style: 'destructive',
+            onPress: () => {
+              void (async () => {
+                setIntegrityBusy(true);
+                const applied = await adminHealRoleConsistency(false);
+                if (applied.success) {
+                  await refreshFromCloud({ force: true });
+                  await loadIntegritySummary();
+                }
+                setIntegrityBusy(false);
+                Alert.alert(
+                  applied.success ? 'Healed' : 'Heal failed',
+                  applied.success
+                    ? [
+                        `Broken husband FKs cleared: ${applied.raw?.cleared_broken_husband_fk ?? h}`,
+                        `Broken wife FKs cleared: ${applied.raw?.cleared_broken_wife_fk ?? w}`,
+                        `Stale spouse member rows deleted: ${applied.raw?.deleted_stale_spouse_member_rows ?? stale}`,
+                      ].join('\n')
+                    : applied.error ?? 'Unknown error'
+                );
+              })();
+            },
+          },
+        ]
+      );
+    })();
+  }, [refreshFromCloud, loadIntegritySummary, integrityCounts]);
+
+  const runFixAllGenerationInversions = useCallback(() => {
+    void (async () => {
+      setIntegrityBusy(true);
+      const preview = await adminFixAllGenerationInversions(true, 500);
+      setIntegrityBusy(false);
+      if (!preview.success) {
+        Alert.alert('Bulk fix unavailable', preview.error ?? 'Unknown error');
+        return;
+      }
+      const count = Number(preview.raw?.people_count ?? 0);
+      if (count === 0) {
+        const multi = integrityCounts?.children_in_multiple_families ?? 0;
+        Alert.alert(
+          'No generation inversions',
+          multi > 0
+            ? `None found.\n\nYou still have ${multi} multi-parent kids — use “Heal multi-parent kids”.`
+            : 'Cloud found no spouse-on-parent or sibling-as-child cases.'
+        );
+        await loadCloudInversions();
+        await loadIntegritySummary();
+        return;
+      }
+      const sample = Array.isArray(preview.raw?.people)
+        ? (preview.raw!.people as { person?: string; name?: string }[])
+            .slice(0, 8)
+            .map((p) => `· ${p.name || p.person}`)
+            .join('\n')
+        : '';
+      Alert.alert(
+        'Fix all generation inversions',
+        [
+          `Would fix ${count} people (cloud).`,
+          sample ? `\n${sample}${count > 8 ? '\n· …' : ''}` : '',
+          '',
+          'Clears wrong spouse roles and unlinks siblings wrongly listed as children. Does not merge people.',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: `Apply (${count})`,
+            style: 'destructive',
+            onPress: () => {
+              void (async () => {
+                setIntegrityBusy(true);
+                const applied = await adminFixAllGenerationInversions(false, 500);
+                if (applied.success) {
+                  await refreshFromCloud({ force: true });
+                  await loadCloudInversions();
+                  await loadIntegritySummary();
+                }
+                setIntegrityBusy(false);
+                Alert.alert(
+                  applied.success ? 'Inversions fixed' : 'Bulk fix failed',
+                  applied.success
+                    ? [
+                        `People fixed: ${applied.raw?.fixed ?? 0}`,
+                        `Failed: ${applied.raw?.failed ?? 0}`,
+                        `Link actions: ${applied.raw?.actions_total ?? 0}`,
+                      ].join('\n')
+                    : applied.error ?? 'Unknown error'
+                );
+              })();
+            },
+          },
+        ]
+      );
+    })();
+  }, [refreshFromCloud, loadCloudInversions, loadIntegritySummary, integrityCounts]);
+
+  const runHealMultiParentChildren = useCallback(() => {
+    void (async () => {
+      setIntegrityBusy(true);
+      const preview = await adminHealMultiParentChildren(true, 500);
+      setIntegrityBusy(false);
+      if (!preview.success) {
+        Alert.alert('Multi-parent heal unavailable', preview.error ?? 'Unknown error');
+        return;
+      }
+      const before = Number(preview.raw?.multi_parent_before ?? 0);
+      const would = Number(preview.raw?.would_auto_fix ?? 0);
+      const review = Number(preview.raw?.needs_review ?? 0);
+      if (before === 0) {
+        Alert.alert('No multi-parent kids', 'Every child is linked to at most one family.');
+        await loadIntegritySummary();
+        return;
+      }
+      if (would === 0) {
+        Alert.alert(
+          'Needs manual review',
+          `${before} kids have multiple parent families, but none are safe auto-fixes (conflicting parent couples).\n\nOpen a child in link surgery and keep only the correct family.`
+        );
+        await loadIntegritySummary();
+        return;
+      }
+      Alert.alert(
+        'Heal multi-parent kids',
+        [
+          `Kids with multiple parent families: ${before}`,
+          `Safe auto-fix (keep richest compatible family): ${would}`,
+          `Leave for review (conflicting parents): ${review}`,
+          '',
+          'Also dedupes membership rows and collapses parallel families first.',
+        ].join('\n'),
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: `Apply (${would})`,
+            style: 'destructive',
+            onPress: () => {
+              void (async () => {
+                setIntegrityBusy(true);
+                const applied = await adminHealMultiParentChildren(false, 500);
+                if (applied.success) {
+                  await refreshFromCloud({ force: true });
+                  await loadIntegritySummary();
+                }
+                setIntegrityBusy(false);
+                Alert.alert(
+                  applied.success ? 'Multi-parent heal done' : 'Heal failed',
+                  applied.success
+                    ? [
+                        `Before: ${applied.raw?.multi_parent_before ?? before}`,
+                        `After: ${applied.raw?.multi_parent_after ?? '?'}`,
+                        `Auto-fixed: ${applied.raw?.auto_fixed ?? would}`,
+                        `Still need review: ${applied.raw?.needs_review ?? review}`,
+                        `Extra links removed: ${applied.raw?.removed_other_links ?? 0}`,
+                      ].join('\n')
+                    : applied.error ?? 'Unknown error'
+                );
+              })();
+            },
+          },
+        ]
+      );
+    })();
+  }, [refreshFromCloud, loadIntegritySummary]);
 
   // Families: require a query — never materialize the whole family map.
   useEffect(() => {
@@ -639,10 +943,7 @@ export default function AdminDataScreen() {
               <TouchableOpacity
                 key={childId}
                 style={styles.childChip}
-                onPress={() => {
-                  setInspectPersonId(childId);
-                  setTab('people');
-                }}
+                onPress={() => setInspectPersonId(childId)}
               >
                 <Text style={styles.childChipText}>{displayName(child, childId)}</Text>
               </TouchableOpacity>
@@ -731,12 +1032,19 @@ export default function AdminDataScreen() {
         {tab === 'issues' && scanningIssues ? (
           <Text style={styles.syncTextSecondary}>Scanning issues…</Text>
         ) : null}
-        {tab === 'issues' && !scanningIssues && duplicateGroups.length > 0 ? (
+        {tab === 'issues' && !scanningIssues && (duplicateGroups.length > 0 || localInversionTotal > 0) ? (
           <Text style={styles.issueBannerText}>
-            {duplicateGroups.length} parallel family group{duplicateGroups.length === 1 ? '' : 's'}
-            {localInversions.length
-              ? ` · ${localInversions.length} generation inversion${localInversions.length === 1 ? '' : 's'}`
-              : ''}
+            {duplicateGroups.length > 0
+              ? `${duplicateGroups.length} parallel family group${duplicateGroups.length === 1 ? '' : 's'}`
+              : null}
+            {duplicateGroups.length > 0 && localInversionTotal > 0 ? ' · ' : null}
+            {localInversionTotal > 0
+              ? `${localInversionTotal} generation inversion${localInversionTotal === 1 ? '' : 's'}${
+                  localInversionTotal > localInversions.length
+                    ? ` (showing ${localInversions.length})`
+                    : ''
+                }`
+              : null}
           </Text>
         ) : null}
         <TouchableOpacity onPress={() => void refreshFromCloud()} style={styles.syncRow}>
@@ -840,35 +1148,6 @@ export default function AdminDataScreen() {
               </TouchableOpacity>
             </View>
 
-            <Modal
-              visible={!!inspectPersonId}
-              animationType="slide"
-              presentationStyle="pageSheet"
-              onRequestClose={() => setInspectPersonId(null)}
-            >
-              <View style={styles.linkModalShell}>
-                <View style={styles.linkModalHeader}>
-                  <Text style={styles.linkModalTitle}>Person Links</Text>
-                  <TouchableOpacity onPress={() => setInspectPersonId(null)} hitSlop={12}>
-                    <Text style={styles.linkModalClose}>Close</Text>
-                  </TouchableOpacity>
-                </View>
-                {inspectPersonId ? (
-                  <ScrollView contentContainerStyle={styles.linkModalBody}>
-                    <PersonLinkSurgeryPanel
-                      personId={inspectPersonId}
-                      onClose={() => setInspectPersonId(null)}
-                      onOpenPerson={(id) => {
-                        // Stay in surgery — jump the panel to the related person.
-                        const hit = lookupIndividual(treeData?.individuals, id);
-                        setInspectPersonId(hit?.id ?? id);
-                      }}
-                    />
-                  </ScrollView>
-                ) : null}
-              </View>
-            </Modal>
-
             {results.length === 0 && !searching && query.trim() ? (
               <Text style={styles.hint}>
                 No matches for “{query.trim()}”. Try fewer tokens, a GEDCOM id (I123), or tap Find on Your claim.
@@ -967,21 +1246,174 @@ export default function AdminDataScreen() {
         {tab === 'issues' ? (
           <>
             <View style={styles.mergeSection}>
+              <Text style={styles.mergeTitle}>Bad links</Text>
+              <Text style={styles.hint}>
+                Use the matching tool:{'\n'}
+                · Multi-parent kids → Heal multi-parent kids{'\n'}
+                · Stale spouse rows / broken FKs → Heal broken FKs{'\n'}
+                · Gen. inversions → Fix all generation inversions{'\n'}
+                Missing parents at the tree edge are normal. Never merges people; I123 ≠ @I123@.
+              </Text>
+              {integrityBusy ? (
+                <ActivityIndicator style={{ marginVertical: 8 }} color={Colors.accent} />
+              ) : null}
+              {integrityError ? <Text style={styles.issueRole}>{integrityError}</Text> : null}
+              {integrityLoadedAt ? (
+                <Text style={styles.hint}>Last refresh {integrityLoadedAt}</Text>
+              ) : null}
+
+              <View style={styles.scoreGrid}>
+                {(
+                  [
+                    ['Gen. inversions', integrityLocal?.generation_inversions ?? localInversionTotal],
+                    [
+                      'Spouse as child',
+                      Math.max(
+                        integrityLocal?.spouse_and_child_same_family ?? 0,
+                        integrityCounts?.spouse_and_child_same_family ?? 0
+                      ),
+                    ],
+                    ['Parallel families', integrityLocal?.parallel_parent_families ?? duplicateGroups.length],
+                    ['Broken spouse FKs', integrityCounts?.broken_spouse_fks ?? 0],
+                    ['Stale spouse rows', integrityCounts?.stale_spouse_member_rows ?? 0],
+                    ['Multi-parent kids', integrityCounts?.children_in_multiple_families ?? 0],
+                  ] as const
+                ).map(([label, value]) => (
+                  <View key={label} style={[styles.scoreCell, value > 0 && styles.scoreCellHot]}>
+                    <Text style={[styles.scoreValue, value > 0 && styles.scoreValueHot]}>{value}</Text>
+                    <Text style={styles.scoreLabel}>{label}</Text>
+                  </View>
+                ))}
+              </View>
+
+              {integrityRows.length > 0 ? (
+                <>
+                  <Text style={[styles.sectionLabel, { marginTop: 10 }]}>
+                    Cloud bad-link rows ({integrityRows.length}
+                    {integrityRows.length >= 40 ? '+' : ''})
+                  </Text>
+                  {integrityRows.slice(0, 12).map((row, idx) => (
+                    <View
+                      key={`${row.issue_type}-${row.family_gedcom_id}-${row.person_gedcom_id}-${idx}`}
+                      style={styles.issueGroup}
+                    >
+                      <Text style={styles.issueRole}>{row.issue_type}</Text>
+                      <Text style={styles.familyMeta}>
+                        {[row.family_gedcom_id, row.person_gedcom_id].filter(Boolean).join(' · ')}
+                      </Text>
+                      {row.detail ? <Text style={styles.hint}>{row.detail}</Text> : null}
+                      {row.person_gedcom_id ? (
+                        <TouchableOpacity
+                          style={[styles.smallBtn, { alignSelf: 'flex-start', marginTop: 6 }]}
+                          onPress={() => setInspectPersonId(row.person_gedcom_id)}
+                        >
+                          <Text style={styles.smallBtnText}>Open link surgery</Text>
+                        </TouchableOpacity>
+                      ) : null}
+                    </View>
+                  ))}
+                </>
+              ) : null}
+
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+                <TouchableOpacity
+                  style={styles.smallBtn}
+                  disabled={integrityBusy}
+                  onPress={() => void loadIntegritySummary()}
+                >
+                  <Text style={styles.smallBtnText}>
+                    {integrityBusy ? 'Scanning…' : 'Refresh bad links'}
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.smallBtn}
+                  disabled={integrityBusy}
+                  onPress={runHealMultiParentChildren}
+                >
+                  <Text style={styles.smallBtnText}>Heal multi-parent kids</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.smallBtn}
+                  disabled={integrityBusy}
+                  onPress={runHealRoleConsistency}
+                >
+                  <Text style={styles.smallBtnText}>Heal broken FKs / stale roles</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.smallBtn}
+                  disabled={integrityBusy}
+                  onPress={runFixAllGenerationInversions}
+                >
+                  <Text style={styles.smallBtnText}>Fix all generation inversions</Text>
+                </TouchableOpacity>
+              </View>
+
+              {(integrityCounts?.children_in_multiple_families ?? 0) > 0 ||
+              multiParentRows.length > 0 ? (
+                <>
+                  <Text style={[styles.sectionLabel, { marginTop: 12 }]}>
+                    Multi-parent kids (
+                    {integrityCounts?.children_in_multiple_families ?? multiParentRows.length}
+                    {multiParentRows.length >= 40 ? ', showing 40' : ''})
+                  </Text>
+                  <Text style={styles.hint}>
+                    Child linked as child on more than one family. Safe heal keeps the fullest
+                    compatible parent family and drops subset/parentless extras; conflicting couples
+                    stay for link surgery.
+                  </Text>
+                  {multiParentRows.slice(0, 12).map((row) => {
+                    const name =
+                      [row.first_name, row.last_name].filter(Boolean).join(' ') ||
+                      row.child_gedcom_id;
+                    return (
+                      <View key={row.child_gedcom_id} style={styles.issueGroup}>
+                        <Text style={styles.mergeTitle}>{name}</Text>
+                        <Text style={styles.familyMeta}>
+                          {row.child_gedcom_id} · {row.family_count} families
+                        </Text>
+                        {row.parent_pairs?.length ? (
+                          <Text style={styles.hint}>{row.parent_pairs.slice(0, 3).join('\n')}</Text>
+                        ) : null}
+                        <TouchableOpacity
+                          style={[styles.smallBtn, { alignSelf: 'flex-start', marginTop: 6 }]}
+                          onPress={() => setInspectPersonId(row.child_gedcom_id)}
+                        >
+                          <Text style={styles.smallBtnText}>Open link surgery</Text>
+                        </TouchableOpacity>
+                      </View>
+                    );
+                  })}
+                </>
+              ) : null}
+            </View>
+
+            <View style={styles.mergeSection}>
               <Text style={styles.mergeTitle}>Generation inversions</Text>
               <Text style={styles.hint}>
-                People attached as a spouse on their parent family, or marriages that list siblings as children — the usual reason siblings appear under Children.
+                Spouse on their own parent family, or marriage listing siblings as children. Often
+                empty while multi-parent / stale-role counts are still high — those use different
+                heals above. Per-person One-click fix is in link surgery.
               </Text>
-              <TouchableOpacity
-                style={[styles.smallBtn, { alignSelf: 'flex-start', marginTop: 8 }]}
-                onPress={() => void loadCloudInversions()}
-                disabled={loadingInversions}
-              >
-                {loadingInversions ? (
-                  <ActivityIndicator size="small" color={Colors.accent} />
-                ) : (
-                  <Text style={styles.smallBtnText}>Refresh cloud audit</Text>
-                )}
-              </TouchableOpacity>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+                <TouchableOpacity
+                  style={styles.smallBtn}
+                  onPress={() => void loadCloudInversions()}
+                  disabled={loadingInversions || integrityBusy}
+                >
+                  {loadingInversions ? (
+                    <ActivityIndicator size="small" color={Colors.accent} />
+                  ) : (
+                    <Text style={styles.smallBtnText}>Refresh cloud audit</Text>
+                  )}
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.smallBtn}
+                  disabled={integrityBusy}
+                  onPress={runFixAllGenerationInversions}
+                >
+                  <Text style={styles.smallBtnText}>Fix all (cloud)</Text>
+                </TouchableOpacity>
+              </View>
             </View>
 
             {scanningIssues ? (
@@ -1010,10 +1442,7 @@ export default function AdminDataScreen() {
                     <Text style={styles.hint}>{row.detail}</Text>
                     <TouchableOpacity
                       style={[styles.smallBtn, { alignSelf: 'flex-start', marginTop: 8 }]}
-                      onPress={() => {
-                        setInspectPersonId(row.personId);
-                        setTab('people');
-                      }}
+                      onPress={() => setInspectPersonId(row.personId)}
                     >
                       <Text style={styles.smallBtnText}>Fix roles in link surgery</Text>
                     </TouchableOpacity>
@@ -1039,10 +1468,7 @@ export default function AdminDataScreen() {
                     <Text style={styles.hint}>{row.detail}</Text>
                     <TouchableOpacity
                       style={[styles.smallBtn, { alignSelf: 'flex-start', marginTop: 8 }]}
-                      onPress={() => {
-                        setInspectPersonId(row.person_gedcom_id);
-                        setTab('people');
-                      }}
+                      onPress={() => setInspectPersonId(row.person_gedcom_id)}
                     >
                       <Text style={styles.smallBtnText}>Fix roles in link surgery</Text>
                     </TouchableOpacity>
@@ -1094,6 +1520,47 @@ export default function AdminDataScreen() {
         ) : null}
       </ScrollView>
 
+      <Modal
+        visible={!!inspectPersonId}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onRequestClose={() => setInspectPersonId(null)}
+      >
+        <View style={styles.linkModalShell}>
+          <View style={styles.linkModalHeader}>
+            <Text style={styles.linkModalTitle}>Person Links</Text>
+            <TouchableOpacity onPress={() => setInspectPersonId(null)} hitSlop={12}>
+              <Text style={styles.linkModalClose}>Close</Text>
+            </TouchableOpacity>
+          </View>
+          {inspectPersonId ? (
+            <ScrollView contentContainerStyle={styles.linkModalBody}>
+              <PersonLinkSurgeryPanel
+                personId={inspectPersonId}
+                onClose={() => setInspectPersonId(null)}
+                onOpenPerson={(id) => {
+                  const hit = lookupIndividual(treeData?.individuals, id);
+                  setInspectPersonId(hit?.id ?? id);
+                }}
+                onFixed={(fixedId) => {
+                  // Stay on current tab (Issues). Prune fixed rows immediately.
+                  setLocalInversions((prev) => {
+                    const next = prev.filter((r) => !exactGedcomId(r.personId, fixedId));
+                    setLocalInversionTotal((total) =>
+                      Math.max(next.length, total - (prev.length - next.length))
+                    );
+                    return next;
+                  });
+                  setCloudInversions((prev) =>
+                    prev.filter((r) => !exactGedcomId(r.person_gedcom_id, fixedId))
+                  );
+                }}
+              />
+            </ScrollView>
+          ) : null}
+        </View>
+      </Modal>
+
       <Modal visible={!!selected} animationType="slide" presentationStyle="pageSheet">
         <KeyboardAvoidingView style={styles.modal} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <Text style={styles.modalTitle}>Edit {selected?.gedcom_id}</Text>
@@ -1144,6 +1611,39 @@ function createStyles(Colors: ColorPalette) {
     fontWeight: '700' as const,
     color: Colors.danger,
     marginBottom: 4,
+  },
+  scoreGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginTop: 6,
+  },
+  scoreCell: {
+    minWidth: '30%',
+    flexGrow: 1,
+    backgroundColor: Colors.card,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: Colors.cardBorder,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+  },
+  scoreCellHot: {
+    borderColor: 'rgba(196, 92, 74, 0.45)',
+    backgroundColor: 'rgba(196, 92, 74, 0.08)',
+  },
+  scoreValue: {
+    fontSize: 18,
+    fontWeight: '800' as const,
+    color: Colors.text,
+  },
+  scoreValueHot: {
+    color: Colors.danger,
+  },
+  scoreLabel: {
+    fontSize: 11,
+    color: Colors.textSecondary,
+    marginTop: 2,
   },
   syncRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 },
   syncRefresh: { fontSize: 12, color: Colors.accent, fontWeight: '600' as const },

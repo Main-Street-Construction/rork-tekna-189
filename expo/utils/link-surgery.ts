@@ -1,7 +1,26 @@
 import type { FamilyTreeData, GedcomFamily, GedcomIndividual } from '@/types/genealogy';
 import { displayName } from '@/utils/family-admin';
 import { getChildren, getParents, getSiblings, getSpouses } from '@/utils/gedcom-parser';
-import { idInList, lookupFamily, lookupIndividual, sameGedcomId } from '@/utils/gedcom-id';
+import {
+  exactGedcomId,
+  idInList,
+  lookupFamily,
+  lookupIndividual,
+} from '@/utils/gedcom-id';
+
+/** Index key — exact id (trim only). Never equate I123 with @I123@. */
+function normId(id: string): string {
+  return id.trim();
+}
+
+function pushIndex(map: Map<string, string[]>, key: string, familyId: string): void {
+  const list = map.get(key);
+  if (!list) {
+    map.set(key, [familyId]);
+    return;
+  }
+  if (list[list.length - 1] !== familyId && !list.includes(familyId)) list.push(familyId);
+}
 
 export type LinkSmell =
   | 'spouse_on_parent_family'
@@ -35,8 +54,8 @@ function spouseRoleOnFamily(
   personId: string,
   family: GedcomFamily
 ): 'husband' | 'wife' | null {
-  if (sameGedcomId(family.husbandId, personId)) return 'husband';
-  if (sameGedcomId(family.wifeId, personId)) return 'wife';
+  if (exactGedcomId(family.husbandId, personId)) return 'husband';
+  if (exactGedcomId(family.wifeId, personId)) return 'wife';
   return null;
 }
 
@@ -86,7 +105,7 @@ export function buildPersonLinkSurgeryView(
     return {
       family,
       parents,
-      isPrimary: sameGedcomId(person.familyAsChild, family.id),
+      isPrimary: exactGedcomId(person.familyAsChild, family.id),
     };
   });
   const parentFamilyIdSet = new Set(parentFamilies.map((pf) => pf.family.id));
@@ -111,7 +130,7 @@ export function buildPersonLinkSurgeryView(
       if (!smells.includes('spouse_on_parent_family')) smells.push('spouse_on_parent_family');
     }
     const siblingChildren = children.filter((c) =>
-      Array.from(siblingIds).some((sid) => sameGedcomId(sid, c.id))
+      Array.from(siblingIds).some((sid) => exactGedcomId(sid, c.id))
     );
     // Only flag sibling-as-child on real marriages (not the parent family itself).
     if (siblingChildren.length > 0 && !isAlsoChildHere) {
@@ -230,9 +249,9 @@ export function planOneClickLinkFix(
     // Never unlink from the parent family in this branch.
     if (sf.smells.includes('spouse_on_parent_family')) continue;
     for (const child of sf.children) {
-      const isSibling = Array.from(siblingIds).some((sid) => sameGedcomId(sid, child.id));
+      const isSibling = Array.from(siblingIds).some((sid) => exactGedcomId(sid, child.id));
       if (!isSibling) continue;
-      if (sameGedcomId(child.id, canonicalId)) continue;
+      if (exactGedcomId(child.id, canonicalId)) continue;
       const key = `unlink_child:${child.id}:${sf.family.id}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -284,68 +303,67 @@ export type GenerationInversionRow = {
   detail: string;
 };
 
-/** Local scan for the same smells the DB audit targets. */
+/**
+ * Local scan for generation-link smells.
+ * Complexity: O(families + people + spouse/child edges) — never O(people×families).
+ * Uses one-pass indexes; do NOT call findSpouseFamilies/findChildFamilies in the people loop.
+ */
 export function findGenerationInversions(data: FamilyTreeData): GenerationInversionRow[] {
   const rows: GenerationInversionRow[] = [];
 
-  // Index once — never call getSiblings (it rescans all families per person).
-  const childFamilyIndex = new Map<string, string[]>();
+  const childToFamilies = new Map<string, string[]>();
+  const spouseToFamilies = new Map<string, string[]>();
+  const familyChildNorms = new Map<string, Set<string>>();
+
   data.families.forEach((family) => {
+    const childNorms = new Set<string>();
     for (const childId of family.childrenIds ?? []) {
-      const list = childFamilyIndex.get(childId);
-      if (list) list.push(family.id);
-      else childFamilyIndex.set(childId, [family.id]);
-      // Also index stripped forms so lookups by bare id work.
-      const stripped = childId.replace(/^@/, '').replace(/@$/, '');
-      if (stripped !== childId) {
-        const list2 = childFamilyIndex.get(stripped);
-        if (list2) list2.push(family.id);
-        else childFamilyIndex.set(stripped, [family.id]);
-      }
+      const key = normId(childId);
+      childNorms.add(key);
+      pushIndex(childToFamilies, key, family.id);
     }
+    familyChildNorms.set(family.id, childNorms);
+    if (family.husbandId) pushIndex(spouseToFamilies, normId(family.husbandId), family.id);
+    if (family.wifeId) pushIndex(spouseToFamilies, normId(family.wifeId), family.id);
   });
 
-  const siblingIdsFor = (personId: string): Set<string> => {
-    const out = new Set<string>();
-    const famIds = new Set<string>([
-      ...(childFamilyIndex.get(personId) ?? []),
-      ...(childFamilyIndex.get(personId.replace(/^@/, '').replace(/@$/, '')) ?? []),
-    ]);
-    for (const famId of famIds) {
-      const family = data.families.get(famId);
-      if (!family) continue;
-      for (const kidId of family.childrenIds ?? []) {
-        if (!sameGedcomId(kidId, personId)) out.add(kidId);
-      }
-    }
-    const person = lookupIndividual(data.individuals, personId)?.value;
-    const asChild = person?.familyAsChild
-      ? lookupFamily(data.families, person.familyAsChild)?.value
-      : undefined;
-    if (asChild) {
-      for (const kidId of asChild.childrenIds ?? []) {
-        if (!sameGedcomId(kidId, personId)) out.add(kidId);
-      }
-    }
-    return out;
-  };
-
   data.individuals.forEach((person) => {
-    const spouseFamilies = findSpouseFamilies(person.id, data);
-    if (spouseFamilies.length === 0) return;
-
-    const childFamilyIds = new Set(findChildFamilies(person.id, data).map((f) => f.id));
-    if (person.familyAsChild) {
-      const primary = lookupFamily(data.families, person.familyAsChild);
-      if (primary) childFamilyIds.add(primary.id);
+    const pKey = normId(person.id);
+    const spouseFamIds = new Set<string>(spouseToFamilies.get(pKey) ?? []);
+    for (const fid of person.familiesAsSpouse ?? []) {
+      if (!fid) continue;
+      const fam = data.families.get(fid) ?? lookupFamily(data.families, fid)?.value;
+      if (fam) spouseFamIds.add(fam.id);
     }
-    const siblingIds = siblingIdsFor(person.id);
+    if (spouseFamIds.size === 0) return;
 
-    for (const family of spouseFamilies) {
+    const childFamIds = new Set<string>(childToFamilies.get(pKey) ?? []);
+    if (person.familyAsChild) {
+      const primary =
+        data.families.get(person.familyAsChild) ??
+        lookupFamily(data.families, person.familyAsChild)?.value;
+      if (primary) childFamIds.add(primary.id);
+    }
+
+    const siblingNorms = new Set<string>();
+    for (const famId of childFamIds) {
+      const kids = familyChildNorms.get(famId);
+      if (!kids) continue;
+      for (const k of kids) {
+        if (k !== pKey) siblingNorms.add(k);
+      }
+    }
+
+    for (const famId of spouseFamIds) {
+      const family = data.families.get(famId) ?? lookupFamily(data.families, famId)?.value;
+      if (!family) continue;
       const spouseRole = spouseRoleOnFamily(person.id, family);
       if (!spouseRole) continue;
 
-      if (childFamilyIds.has(family.id) || idInList(family.childrenIds, person.id)) {
+      const isChildHere =
+        childFamIds.has(family.id) || (familyChildNorms.get(family.id)?.has(pKey) ?? false);
+
+      if (isChildHere) {
         rows.push({
           personId: person.id,
           personName: displayName(person, person.id),
@@ -354,24 +372,28 @@ export function findGenerationInversions(data: FamilyTreeData): GenerationInvers
           reason: 'spouse_on_own_child_family',
           detail: `${displayName(person)} is ${spouseRole} on ${family.id} and also a child there`,
         });
+        continue;
       }
 
+      if (siblingNorms.size === 0) continue;
       const siblingChildren = (family.childrenIds ?? []).filter((id) =>
-        Array.from(siblingIds).some((sid) => sameGedcomId(sid, id))
+        siblingNorms.has(normId(id))
       );
-      // Don't double-count the parent-family case as sibling-as-child.
-      if (siblingChildren.length > 0 && !childFamilyIds.has(family.id)) {
-        rows.push({
-          personId: person.id,
-          personName: displayName(person, person.id),
-          familyId: family.id,
-          spouseRole,
-          reason: 'sibling_as_child_of_marriage',
-          detail: `${displayName(person)}'s marriage ${family.id} lists sibling(s) as children: ${siblingChildren
-            .map((id) => displayName(lookupIndividual(data.individuals, id)?.value, id))
-            .join(', ')}`,
-        });
-      }
+      if (siblingChildren.length === 0) continue;
+
+      rows.push({
+        personId: person.id,
+        personName: displayName(person, person.id),
+        familyId: family.id,
+        spouseRole,
+        reason: 'sibling_as_child_of_marriage',
+        detail: `${displayName(person)}'s marriage ${family.id} lists sibling(s) as children: ${siblingChildren
+          .map((id) => {
+            const hit = data.individuals.get(id) ?? lookupIndividual(data.individuals, id)?.value;
+            return displayName(hit, id);
+          })
+          .join(', ')}`,
+      });
     }
   });
 

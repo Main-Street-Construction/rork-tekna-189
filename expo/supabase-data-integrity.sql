@@ -12,7 +12,15 @@
 --   4. Run expo/supabase-migration-v13d-link-surgery.sql
 --      (generation-inversion audit + clear husband/wife without
 --       deleting children — fixes "siblings look like children")
---   5. Then run audits/fixes below in the same SQL Editor
+--   5. Run expo/supabase-migration-v14-idempotent-link-fix.sql
+--      (exact-id link repair; I123 ≠ @I123@)
+--   6. Run expo/supabase-migration-v15-role-consistency.sql
+--      (role consistency audit/heal + empty family sweep + claim audit)
+--   7. Run expo/supabase-migration-v16-bad-link-guards.sql
+--      (block spouse↔child bad links + bulk gen-inversion fix)
+--   8. Run expo/supabase-migration-v17-multi-parent-heal.sql
+--      (safe heal for kids linked to multiple parent families)
+--   9. Then run audits/fixes below in the same SQL Editor
 --      (no JWT needed there; app callers still must be admins)
 --
 -- App: Admin → Data Console → Map (link surgery) or Issues tab
@@ -68,6 +76,13 @@ SELECT * FROM public.admin_audit_duplicate_notes();
 -- Broken FKs / orphan membership rows
 SELECT * FROM public.admin_audit_orphan_links();
 
+-- Bad links only: broken spouse FKs, stale husband/wife member rows,
+-- spouse+child same family. (Parentless edges are normal — not listed.)
+SELECT * FROM public.admin_audit_role_consistency();
+
+-- Claims that point at a missing exact gedcom_id (no @-strip)
+SELECT * FROM public.admin_audit_claim_integrity();
+
 -- Full child → parents map (optional filter)
 -- SELECT * FROM public.admin_audit_child_parent_map(NULL);
 -- SELECT * FROM public.admin_audit_child_parent_map('I123');
@@ -82,6 +97,21 @@ SELECT * FROM public.admin_audit_orphan_links();
 -- Collapse parallel families that share the same husband/wife pair
 -- (keeps the family with the most children)
 -- SELECT public.admin_collapse_all_parallel_families();
+
+-- Preview then heal role consistency (clears broken spouse FKs +
+-- deletes non-canonical husband/wife/spouse member rows — never merges people)
+-- SELECT public.admin_heal_role_consistency(true);
+-- SELECT public.admin_heal_role_consistency(false);
+
+-- Multi-parent kids: dedupe + collapse parallels + keep richest compatible family
+-- (conflicting parent couples left for review)
+-- SELECT public.admin_heal_multi_parent_children(true);
+-- SELECT public.admin_heal_multi_parent_children(false);
+
+-- Optional: delete empty family shells only (no parents AND no children).
+-- Do NOT use this to “fix” parentless people at tree extremities.
+-- SELECT public.admin_sweep_empty_families(true);
+-- SELECT public.admin_sweep_empty_families(false);
 
 -- ------------------------------------------------------------
 -- D) LINK SURGERY (edit IDs, then uncomment)

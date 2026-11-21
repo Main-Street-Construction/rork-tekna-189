@@ -442,8 +442,121 @@ export async function adminClearFamilySpouse(familyGedcomId: string, which: 'hus
   });
 }
 
-export async function adminAuditMultiFamilyChildren() {
+export type GenerationLinkFixAction = {
+  type: 'clear_spouse' | 'unlink_child';
+  family?: string;
+  role?: 'husband' | 'wife';
+  child?: string;
+  label?: string;
+  already_applied?: boolean;
+};
+
+/** Atomic cloud repair for one person. Requires migration v14. */
+export async function adminFixPersonGenerationLinks(personGedcomId: string): Promise<{
+  success: boolean;
+  error?: string;
+  missing?: boolean;
+  alreadyClean?: boolean;
+  actionCount?: number;
+  personName?: string;
+  actions?: GenerationLinkFixAction[];
+}> {
+  const { data, error } = await supabase.rpc('admin_fix_person_generation_links', {
+    person_gedcom_id: personGedcomId,
+  });
+  if (error) {
+    const msg = error.message ?? 'Cloud fix failed';
+    const missing = /admin_fix_person_generation_links|schema cache|does not exist|PGRST202/i.test(msg);
+    return { success: false, error: msg, missing };
+  }
+  const result = (data ?? {}) as {
+    success?: boolean;
+    error?: string;
+    already_clean?: boolean;
+    action_count?: number;
+    person_name?: string;
+    actions?: GenerationLinkFixAction[];
+  };
+  if (result.success === false) {
+    return { success: false, error: result.error ?? 'Cloud fix failed' };
+  }
+  return {
+    success: true,
+    alreadyClean: !!result.already_clean,
+    actionCount: result.action_count ?? result.actions?.length ?? 0,
+    personName: result.person_name,
+    actions: result.actions ?? [],
+  };
+}
+
+export type MultiFamilyChildRow = {
+  child_gedcom_id: string;
+  first_name: string | null;
+  last_name: string | null;
+  birth_date: string | null;
+  family_count: number;
+  family_gedcom_ids: string[] | null;
+  parent_pairs: string[] | null;
+};
+
+export async function adminAuditMultiFamilyChildren(): Promise<{
+  success: boolean;
+  error?: string;
+  rows: MultiFamilyChildRow[];
+}> {
   const { data, error } = await supabase.rpc('admin_audit_multi_family_children');
-  if (error) return { success: false as const, error: error.message, rows: [] as unknown[] };
-  return { success: true as const, rows: (data ?? []) as unknown[] };
+  if (error) return { success: false, error: error.message, rows: [] };
+  return { success: true, rows: (data ?? []) as MultiFamilyChildRow[] };
+}
+
+export type RoleConsistencyRow = {
+  issue_type: string;
+  family_gedcom_id: string | null;
+  person_gedcom_id: string | null;
+  detail: string | null;
+};
+
+export type ClaimIntegrityRow = {
+  user_id: string;
+  email: string | null;
+  claimed_gedcom_id: string | null;
+  issue: string;
+};
+
+export async function adminAuditRoleConsistency() {
+  const { data, error } = await supabase.rpc('admin_audit_role_consistency');
+  if (error) {
+    return { success: false as const, error: error.message, rows: [] as RoleConsistencyRow[] };
+  }
+  return { success: true as const, rows: (data ?? []) as RoleConsistencyRow[] };
+}
+
+export async function adminAuditClaimIntegrity() {
+  const { data, error } = await supabase.rpc('admin_audit_claim_integrity');
+  if (error) {
+    return { success: false as const, error: error.message, rows: [] as ClaimIntegrityRow[] };
+  }
+  return { success: true as const, rows: (data ?? []) as ClaimIntegrityRow[] };
+}
+
+export async function adminHealRoleConsistency(dryRun = true) {
+  return adminJsonRpc('admin_heal_role_consistency', { dry_run: dryRun });
+}
+
+export async function adminSweepEmptyFamilies(dryRun = true) {
+  return adminJsonRpc('admin_sweep_empty_families', { dry_run: dryRun });
+}
+
+export async function adminFixAllGenerationInversions(dryRun = true, resultLimit = 200) {
+  return adminJsonRpc('admin_fix_all_generation_inversions', {
+    dry_run: dryRun,
+    result_limit: resultLimit,
+  });
+}
+
+export async function adminHealMultiParentChildren(dryRun = true, resultLimit = 300) {
+  return adminJsonRpc('admin_heal_multi_parent_children', {
+    dry_run: dryRun,
+    result_limit: resultLimit,
+  });
 }

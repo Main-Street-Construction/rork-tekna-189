@@ -36,6 +36,7 @@ import {
   adminMergeFamilies,
   adminDeleteFamily,
   adminDeleteIndividual,
+  adminKeepOnlyChildFamily,
   getNextGedcomId,
 } from '@/lib/supabase-rpc';
 import {
@@ -43,7 +44,8 @@ import {
   findDuplicateFamilyGroups,
   findFamilyForParents,
 } from '@/utils/family-admin';
-import { lookupFamily, lookupIndividual, sameGedcomId } from '@/utils/gedcom-id';
+import { exactGedcomId, lookupFamily, lookupIndividual } from '@/utils/gedcom-id';
+import { assertSafeChildLink, assertSafeSpouseOnFamily } from '@/utils/link-guards';
 
 function collectEditDependencyIds(edit: PendingEdit): { personIds: string[]; familyIds: string[] } {
   const data = edit.data as Record<string, unknown>;
@@ -950,6 +952,117 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
     return { success: true, tree: treeDataRef.current };
   }, [persistMergedTree, refreshFromCloud]);
 
+  /**
+   * After a cloud link fix: pull exact family bundles and overwrite local copies
+   * so Issues/surgery don't keep showing stale spouse/child edges.
+   * Count/watermark sync alone can skip link-only changes.
+   */
+  const refreshLinkTargets = useCallback(
+    async (
+      familyIds: string[],
+      personIds: string[] = []
+    ): Promise<{ success: boolean; error?: string }> => {
+      const current = treeDataRef.current;
+      if (!current) return { success: false, error: 'No tree data loaded' };
+
+      const working: FamilyTreeData = {
+        individuals: new Map(current.individuals),
+        families: new Map(current.families),
+      };
+
+      const famSet = Array.from(
+        new Set(familyIds.map((id) => id.trim()).filter(Boolean))
+      );
+      const personSet = Array.from(
+        new Set(personIds.map((id) => id.trim()).filter(Boolean))
+      );
+
+      for (const familyId of famSet) {
+        const bundle = await fetchFamilyBundleByGedcomId(familyId);
+        if (!bundle) {
+          // Family deleted (empty sweep) — drop local copy.
+          const hit = lookupFamily(working.families, familyId);
+          if (hit) working.families.delete(hit.id);
+          continue;
+        }
+
+        for (const ind of bundle.individuals) {
+          const prev = working.individuals.get(ind.id);
+          working.individuals.set(ind.id, {
+            ...ind,
+            familiesAsSpouse: Array.isArray(prev?.familiesAsSpouse)
+              ? prev!.familiesAsSpouse.filter((fid) => fid !== bundle.family.id)
+              : [],
+            familyAsChild:
+              prev?.familyAsChild && prev.familyAsChild !== bundle.family.id
+                ? prev.familyAsChild
+                : undefined,
+          });
+        }
+
+        working.families.set(bundle.family.id, bundle.family);
+      }
+
+      for (const personId of personSet) {
+        if (working.individuals.has(personId)) continue;
+        const fetched = await fetchIndividualByGedcomId(personId);
+        if (fetched) {
+          working.individuals.set(personId, {
+            ...fetched,
+            familiesAsSpouse: Array.isArray(fetched.familiesAsSpouse)
+              ? fetched.familiesAsSpouse
+              : [],
+          });
+        }
+      }
+
+      // Rebuild spouse/child pointers for anyone touched by refreshed families.
+      const touchedPeople = new Set<string>();
+      for (const familyId of famSet) {
+        const fam = lookupFamily(working.families, familyId)?.value;
+        if (!fam) continue;
+        if (fam.husbandId) touchedPeople.add(fam.husbandId);
+        if (fam.wifeId) touchedPeople.add(fam.wifeId);
+        for (const cid of fam.childrenIds ?? []) touchedPeople.add(cid);
+      }
+      for (const pid of personSet) touchedPeople.add(pid);
+
+      for (const pid of touchedPeople) {
+        const person = working.individuals.get(pid);
+        if (!person) continue;
+        const asSpouse: string[] = [];
+        let asChild: string | undefined = person.familyAsChild;
+        working.families.forEach((fam) => {
+          if (exactGedcomId(fam.husbandId, pid) || exactGedcomId(fam.wifeId, pid)) {
+            asSpouse.push(fam.id);
+          }
+          if ((fam.childrenIds ?? []).some((cid) => exactGedcomId(cid, pid))) {
+            if (!asChild) asChild = fam.id;
+          }
+        });
+        // If primary child family was deleted, clear it.
+        if (asChild && !working.families.has(asChild) && !lookupFamily(working.families, asChild)) {
+          asChild = undefined;
+          for (const fam of working.families.values()) {
+            if ((fam.childrenIds ?? []).some((cid) => exactGedcomId(cid, pid))) {
+              asChild = fam.id;
+              break;
+            }
+          }
+        }
+        working.individuals.set(pid, {
+          ...person,
+          familiesAsSpouse: asSpouse,
+          familyAsChild: asChild,
+        });
+      }
+
+      await persistMergedTree(working);
+      return { success: true };
+    },
+    [persistMergedTree]
+  );
+
   const getTreeSnapshot = useCallback((): FamilyTreeData | null => treeDataRef.current, []);
 
   const generateNewId = useCallback(
@@ -1089,25 +1202,60 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
       const family = current.families.get(familyId);
       if (!family) return { success: false, error: 'Family not found: ' + familyId };
 
+      const safe = assertSafeChildLink(childIndividual.id, familyId, current);
+      if (!safe.ok) return { success: false, error: safe.error };
+
       console.log('[FamilyTree] Adding child', childIndividual.id, 'to family', familyId);
       console.log('[FamilyTree] Family husband:', family.husbandId, 'wife:', family.wifeId);
       console.log('[FamilyTree] Child familiesAsSpouse:', childIndividual.familiesAsSpouse);
 
+      const updatedIndividuals = new Map(current.individuals);
+      const updatedFamilies = new Map(current.families);
+
+      // Drop any prior parent-family membership so we never accumulate multi-parent kids.
+      const priorParentId = childIndividual.familyAsChild;
+      if (priorParentId && !exactGedcomId(priorParentId, familyId)) {
+        const oldFamily = lookupFamily(current.families, priorParentId)?.value;
+        if (oldFamily) {
+          updatedFamilies.set(oldFamily.id, {
+            ...oldFamily,
+            childrenIds: (oldFamily.childrenIds ?? []).filter(
+              (cid) => !exactGedcomId(cid, childIndividual.id)
+            ),
+          });
+        }
+      }
+      current.families.forEach((fam) => {
+        if (exactGedcomId(fam.id, familyId)) return;
+        if (!(fam.childrenIds ?? []).some((cid) => exactGedcomId(cid, childIndividual.id))) return;
+        const existing = updatedFamilies.get(fam.id) ?? fam;
+        updatedFamilies.set(fam.id, {
+          ...existing,
+          childrenIds: (existing.childrenIds ?? []).filter(
+            (cid) => !exactGedcomId(cid, childIndividual.id)
+          ),
+        });
+      });
+
       const updatedChild: GedcomIndividual = {
         ...childIndividual,
-        familiesAsSpouse: Array.isArray(childIndividual.familiesAsSpouse) ? childIndividual.familiesAsSpouse : [],
+        familiesAsSpouse: Array.isArray(childIndividual.familiesAsSpouse)
+          ? childIndividual.familiesAsSpouse
+          : [],
         familyAsChild: familyId,
       };
 
+      const baseFamily = updatedFamilies.get(familyId) ?? family;
       const updatedFamily: GedcomFamily = {
-        ...family,
-        childrenIds: [...family.childrenIds, childIndividual.id],
+        ...baseFamily,
+        childrenIds: (baseFamily.childrenIds ?? []).some((cid) =>
+          exactGedcomId(cid, childIndividual.id)
+        )
+          ? baseFamily.childrenIds
+          : [...(baseFamily.childrenIds ?? []), childIndividual.id],
       };
 
-      const updatedIndividuals = new Map(current.individuals);
       updatedIndividuals.set(updatedChild.id, updatedChild);
-
-      const updatedFamilies = new Map(current.families);
       updatedFamilies.set(familyId, updatedFamily);
 
       const newTree: FamilyTreeData = {
@@ -1122,10 +1270,38 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
         return { success: false, error: 'Child saved locally but cloud sync failed: ' + indResult.error };
       }
 
+      // Sync every family we touched so cloud drops stale child memberships.
+      for (const [fid, fam] of updatedFamilies) {
+        if (fid === familyId) continue;
+        const original = current.families.get(fid);
+        if (!original) continue;
+        const wasChild = (original.childrenIds ?? []).some((cid) =>
+          exactGedcomId(cid, childIndividual.id)
+        );
+        const stillChild = (fam.childrenIds ?? []).some((cid) =>
+          exactGedcomId(cid, childIndividual.id)
+        );
+        if (wasChild && !stillChild) {
+          const oldResult = await upsertFamilyInSupabase(fam);
+          if (!oldResult.success) {
+            return {
+              success: false,
+              error: 'Cleared old parent link locally but cloud sync failed: ' + oldResult.error,
+            };
+          }
+        }
+      }
+
       const famResult = await upsertFamilyInSupabase(updatedFamily);
       if (!famResult.success) {
         console.error('[FamilyTree] Cloud update family failed:', famResult.error);
         return { success: false, error: 'Child created but family link failed: ' + famResult.error };
+      }
+
+      // Hard guarantee: only one parent family in cloud for this child.
+      const keep = await adminKeepOnlyChildFamily(updatedChild.id, familyId);
+      if (!keep.success) {
+        console.warn('[FamilyTree] keep-only-child-family:', keep.error);
       }
 
       console.log('[FamilyTree] Successfully added child', updatedChild.id, 'to family', familyId,
@@ -1148,6 +1324,15 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
       if (!parent1) {
         console.error('[FamilyTree] Parent1 not found:', parent1Id);
         return { success: false, error: 'Parent not found: ' + parent1Id };
+      }
+      if (
+        exactGedcomId(childIndividual.id, parent1Id) ||
+        (parent2Id && exactGedcomId(childIndividual.id, parent2Id))
+      ) {
+        return {
+          success: false,
+          error: 'Bad link: a person cannot be both parent and child on the same family.',
+        };
       }
 
       // Reuse an existing family for this parent pair instead of minting a parallel one.
@@ -1454,6 +1639,15 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
       const current = treeDataRef.current;
       if (!current) return { success: false, error: 'No tree data loaded' };
 
+      if (family.husbandId) {
+        const safeH = assertSafeSpouseOnFamily(family.husbandId, family);
+        if (!safeH.ok) return { success: false, error: safeH.error };
+      }
+      if (family.wifeId) {
+        const safeW = assertSafeSpouseOnFamily(family.wifeId, family);
+        if (!safeW.ok) return { success: false, error: safeW.error };
+      }
+
       const updatedFamilies = new Map(current.families);
       updatedFamilies.set(family.id, family);
       const newTree: FamilyTreeData = { ...current, families: updatedFamilies };
@@ -1586,31 +1780,36 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
       const family = treeData.families.get(familyId);
       if (!child) return { success: false, error: 'Child not found: ' + childId };
       if (!family) return { success: false, error: 'Family not found: ' + familyId };
-      if (family.childrenIds.includes(childId)) {
+      if ((family.childrenIds ?? []).some((id) => exactGedcomId(id, childId))) {
         return { success: false, error: 'This person is already a child in this family.' };
       }
+
+      const safe = assertSafeChildLink(childId, familyId, treeData);
+      if (!safe.ok) return { success: false, error: safe.error };
 
       const updatedIndividuals = new Map(treeData.individuals);
       const updatedFamilies = new Map(treeData.families);
 
-      if (child.familyAsChild && child.familyAsChild !== familyId) {
-        const oldFamily = treeData.families.get(child.familyAsChild);
-        if (oldFamily) {
-          updatedFamilies.set(child.familyAsChild, {
-            ...oldFamily,
-            childrenIds: oldFamily.childrenIds.filter((cid) => cid !== childId),
-          });
-        }
-      }
+      treeData.families.forEach((fam) => {
+        if (exactGedcomId(fam.id, familyId)) return;
+        if (!(fam.childrenIds ?? []).some((cid) => exactGedcomId(cid, childId))) return;
+        updatedFamilies.set(fam.id, {
+          ...fam,
+          childrenIds: (fam.childrenIds ?? []).filter((cid) => !exactGedcomId(cid, childId)),
+        });
+      });
 
       const updatedChild: GedcomIndividual = {
         ...child,
         familiesAsSpouse: safeFamiliesAsSpouse(child.familiesAsSpouse),
         familyAsChild: familyId,
       };
+      const baseFamily = updatedFamilies.get(familyId) ?? family;
       const updatedFamily: GedcomFamily = {
-        ...family,
-        childrenIds: family.childrenIds.includes(childId) ? family.childrenIds : [...family.childrenIds, childId],
+        ...baseFamily,
+        childrenIds: (baseFamily.childrenIds ?? []).some((cid) => exactGedcomId(cid, childId))
+          ? baseFamily.childrenIds
+          : [...(baseFamily.childrenIds ?? []), childId],
       };
 
       updatedIndividuals.set(childId, updatedChild);
@@ -1622,10 +1821,14 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
         return { success: false, error: 'Child link saved locally but cloud sync failed: ' + childResult.error };
       }
 
-      if (child.familyAsChild && child.familyAsChild !== familyId) {
-        const oldFam = updatedFamilies.get(child.familyAsChild);
-        if (oldFam) {
-          const oldFamResult = await upsertFamilyInSupabase(oldFam);
+      for (const [fid, fam] of updatedFamilies) {
+        if (exactGedcomId(fid, familyId)) continue;
+        const original = treeData.families.get(fid);
+        if (!original) continue;
+        const wasChild = (original.childrenIds ?? []).some((cid) => exactGedcomId(cid, childId));
+        const stillChild = (fam.childrenIds ?? []).some((cid) => exactGedcomId(cid, childId));
+        if (wasChild && !stillChild) {
+          const oldFamResult = await upsertFamilyInSupabase(fam);
           if (!oldFamResult.success) {
             return { success: false, error: 'Old family update failed: ' + oldFamResult.error };
           }
@@ -1637,13 +1840,22 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
         return { success: false, error: 'Family link failed in cloud: ' + famResult.error };
       }
 
+      const keep = await adminKeepOnlyChildFamily(childId, familyId);
+      if (!keep.success) {
+        console.warn('[FamilyTree] keep-only-child-family:', keep.error);
+      }
+
       return { success: true };
     },
     [persistTreeData]
   );
 
   const removeChildFromFamily = useCallback(
-    async (childId: string, familyId: string): Promise<{ success: boolean; error?: string }> => {
+    async (
+      childId: string,
+      familyId: string,
+      options?: { syncCloud?: boolean }
+    ): Promise<{ success: boolean; error?: string }> => {
       const treeData = treeDataRef.current;
       if (!treeData) return { success: false, error: 'No tree data loaded' };
 
@@ -1655,9 +1867,9 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
       const { id: canonicalChildId, value: child } = childHit;
       const { id: canonicalFamilyId, value: family } = familyHit;
 
-      const nextKids = (family.childrenIds ?? []).filter((id) => !sameGedcomId(id, canonicalChildId));
+      const nextKids = (family.childrenIds ?? []).filter((id) => !exactGedcomId(id, canonicalChildId));
       // Idempotent: already unlinked.
-      if (nextKids.length === (family.childrenIds ?? []).length && !sameGedcomId(child.familyAsChild, canonicalFamilyId)) {
+      if (nextKids.length === (family.childrenIds ?? []).length && !exactGedcomId(child.familyAsChild, canonicalFamilyId)) {
         return { success: true };
       }
 
@@ -1668,7 +1880,7 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
       const updatedChild: GedcomIndividual = {
         ...child,
         familiesAsSpouse: safeFamiliesAsSpouse(child.familiesAsSpouse),
-        familyAsChild: sameGedcomId(child.familyAsChild, canonicalFamilyId)
+        familyAsChild: exactGedcomId(child.familyAsChild, canonicalFamilyId)
           ? undefined
           : child.familyAsChild,
       };
@@ -1678,6 +1890,8 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
       const updatedFamilies = new Map(treeData.families);
       updatedFamilies.set(canonicalFamilyId, updatedFamily);
       await persistTreeData({ individuals: updatedIndividuals, families: updatedFamilies });
+
+      if (options?.syncCloud === false) return { success: true };
 
       const childResult = await updateIndividualInSupabase(updatedChild);
       if (!childResult.success) {
@@ -1806,7 +2020,8 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
   const clearPersonAsSpouseFromFamily = useCallback(
     async (
       personId: string,
-      familyId: string
+      familyId: string,
+      options?: { syncCloud?: boolean }
     ): Promise<{ success: boolean; error?: string; clearedRole?: 'husband' | 'wife' }> => {
       const treeData = treeDataRef.current;
       if (!treeData) return { success: false, error: 'No tree data loaded' };
@@ -1821,10 +2036,10 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
 
       let clearedRole: 'husband' | 'wife' | null = null;
       let nextFamily: GedcomFamily = family;
-      if (sameGedcomId(family.husbandId, canonicalPersonId)) {
+      if (exactGedcomId(family.husbandId, canonicalPersonId)) {
         clearedRole = 'husband';
         nextFamily = { ...family, husbandId: undefined };
-      } else if (sameGedcomId(family.wifeId, canonicalPersonId)) {
+      } else if (exactGedcomId(family.wifeId, canonicalPersonId)) {
         clearedRole = 'wife';
         nextFamily = { ...family, wifeId: undefined };
       } else {
@@ -1835,7 +2050,7 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
       const updatedPerson: GedcomIndividual = {
         ...person,
         familiesAsSpouse: safeFamiliesAsSpouse(person.familiesAsSpouse).filter(
-          (fid) => !sameGedcomId(fid, canonicalFamilyId)
+          (fid) => !exactGedcomId(fid, canonicalFamilyId)
         ),
       };
 
@@ -1844,6 +2059,8 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
       const updatedFamilies = new Map(treeData.families);
       updatedFamilies.set(canonicalFamilyId, nextFamily);
       await persistTreeData({ individuals: updatedIndividuals, families: updatedFamilies });
+
+      if (options?.syncCloud === false) return { success: true, clearedRole };
 
       const personResult = await updateIndividualInSupabase(updatedPerson);
       if (!personResult.success) {
@@ -2158,6 +2375,7 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
     lastSyncResult,
     isDataIncomplete,
     refreshFromCloud,
+    refreshLinkTargets,
     ensureEditDependencies,
     getTreeSnapshot,
   }), [
@@ -2171,6 +2389,6 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
     updateFamily, mergeIndividualsInTree, deleteIndividualFromTree, mergeFamiliesInTree, deleteFamilyFromTree, consolidateParallelFamilies,
     isLoadingFromCloud,
     isBackgroundSyncing, cloudError, loadProgress, lastSyncResult, isDataIncomplete, refreshFromCloud,
-    ensureEditDependencies, getTreeSnapshot,
+    refreshLinkTargets, ensureEditDependencies, getTreeSnapshot,
   ]);
 });

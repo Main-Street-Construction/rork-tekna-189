@@ -26,17 +26,27 @@ import { searchIndividuals } from '@/utils/gedcom-parser';
 import { lookupFamily, lookupIndividual } from '@/utils/gedcom-id';
 import {
   adminClearFamilySpouse,
+  adminFixPersonGenerationLinks,
   adminKeepOnlyChildFamily,
   adminUnlinkChild,
+  type GenerationLinkFixAction,
 } from '@/lib/supabase-rpc';
+import { okOrAlreadyApplied } from '@/utils/link-fix-errors';
 
 type Props = {
   personId: string;
   onClose: () => void;
   onOpenPerson: (id: string) => void;
+  /** Called after a successful fix so the parent can prune Issues without changing tabs. */
+  onFixed?: (personId: string) => void;
 };
 
-export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson }: Props) {
+export default function PersonLinkSurgeryPanel({
+  personId,
+  onClose,
+  onOpenPerson,
+  onFixed,
+}: Props) {
   const Colors = useColors();
   const styles = useMemo(() => createStyles(Colors), [Colors]);
   const {
@@ -47,6 +57,7 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
     linkChildToFamily,
     clearPersonAsSpouseFromFamily,
     refreshFromCloud,
+    refreshLinkTargets,
   } = useFamilyTree();
 
   const [busy, setBusy] = useState(false);
@@ -60,19 +71,87 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
     return buildPersonLinkSurgeryView(personId, treeData);
   }, [treeData, personId]);
 
+  /** Cloud RPC is the write. Local mirror does not upsert again (that race reported a false failure). */
+  const clearSpouseStep = useCallback(
+    async (targetPersonId: string, familyId: string, role: 'husband' | 'wife') => {
+      const cloud = await adminClearFamilySpouse(familyId, role);
+      const cloudOk = okOrAlreadyApplied(cloud);
+      if (!cloudOk.success && !/does not exist|schema cache|PGRST202/i.test(cloud.error ?? '')) {
+        return cloudOk;
+      }
+      const local = await clearPersonAsSpouseFromFamily(targetPersonId, familyId, {
+        syncCloud: cloud.success ? false : true,
+      });
+      if (cloud.success) return { success: true as const };
+      return okOrAlreadyApplied(local);
+    },
+    [clearPersonAsSpouseFromFamily]
+  );
+
+  const unlinkChildStep = useCallback(
+    async (childId: string, familyId: string) => {
+      const cloud = await adminUnlinkChild(childId, familyId);
+      const cloudOk = okOrAlreadyApplied(cloud);
+      if (!cloudOk.success && !/does not exist|schema cache|PGRST202/i.test(cloud.error ?? '')) {
+        return cloudOk;
+      }
+      const local = await removeChildFromFamily(childId, familyId, {
+        syncCloud: cloud.success ? false : true,
+      });
+      if (cloud.success) return { success: true as const };
+      return okOrAlreadyApplied(local);
+    },
+    [removeChildFromFamily]
+  );
+
+  const mirrorCloudActions = useCallback(
+    async (actions: GenerationLinkFixAction[]) => {
+      for (const action of actions) {
+        if (action.already_applied) continue;
+        if (action.type === 'clear_spouse' && action.family && action.role) {
+          await clearPersonAsSpouseFromFamily(personId, action.family, { syncCloud: false });
+        } else if (action.type === 'unlink_child' && action.child && action.family) {
+          await removeChildFromFamily(action.child, action.family, { syncCloud: false });
+        }
+      }
+    },
+    [personId, clearPersonAsSpouseFromFamily, removeChildFromFamily]
+  );
+
   const run = useCallback(
-    async (label: string, fn: () => Promise<{ success: boolean; error?: string }>) => {
+    async (
+      label: string,
+      fn: () => Promise<{ success: boolean; error?: string; familyIds?: string[] }>
+    ) => {
       setBusy(true);
-      const result = await fn();
-      setBusy(false);
+      let result: { success: boolean; error?: string; familyIds?: string[] };
+      try {
+        result = await fn();
+      } catch (e) {
+        setBusy(false);
+        Alert.alert('Failed', e instanceof Error ? e.message : `${label} failed`);
+        return;
+      }
       if (!result.success) {
+        setBusy(false);
         Alert.alert('Failed', result.error ?? `${label} failed`);
         return;
       }
-      void refreshFromCloud();
+      try {
+        const fams = result.familyIds ?? [];
+        if (fams.length > 0) {
+          await refreshLinkTargets(fams, [personId]);
+        } else {
+          await refreshFromCloud({ force: true });
+        }
+      } catch {
+        // Fix already landed; refresh failure shouldn't look like a failed fix.
+      }
+      setBusy(false);
+      onFixed?.(personId);
       Alert.alert('Done', label);
     },
-    [refreshFromCloud]
+    [refreshFromCloud, refreshLinkTargets, onFixed, personId]
   );
 
   const confirmUnlinkChild = (childId: string, familyId: string) => {
@@ -88,13 +167,8 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
           style: 'destructive',
           onPress: () => {
             void run(`Unlinked ${name} as CHILD`, async () => {
-              const local = await removeChildFromFamily(childId, familyId);
-              if (!local.success) return local;
-              const cloud = await adminUnlinkChild(childId, familyId);
-              if (!cloud.success) {
-                return { success: false, error: cloud.error ?? 'Cloud unlink failed' };
-              }
-              return { success: true };
+              const step = await unlinkChildStep(childId, familyId);
+              return { ...step, familyIds: [familyId] };
             });
           },
         },
@@ -138,13 +212,8 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
           style: 'destructive',
           onPress: () => {
             void run(`Removed ${name} as SPOUSE (${role})`, async () => {
-              const local = await clearPersonAsSpouseFromFamily(personId, familyId);
-              if (!local.success) return local;
-              const cloud = await adminClearFamilySpouse(familyId, role);
-              if (!cloud.success) {
-                return { success: false, error: cloud.error ?? 'Cloud clear spouse failed' };
-              }
-              return { success: true };
+              const step = await clearSpouseStep(personId, familyId, role);
+              return { ...step, familyIds: [familyId] };
             });
           },
         },
@@ -260,65 +329,100 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
     );
   };
 
-  const applyOneClickPlan = useCallback(
+  const applyLocalPlan = useCallback(
     async (plan: OneClickFixPlan) => {
       const errors: string[] = [];
       let done = 0;
       for (const action of plan.actions) {
         try {
-          if (action.type === 'clear_spouse') {
-            const local = await clearPersonAsSpouseFromFamily(action.personId, action.familyId);
-            if (!local.success) {
-              errors.push(`${action.label}: ${local.error ?? 'local failed'}`);
-              continue;
-            }
-            const role = local.clearedRole ?? action.role;
-            if (role) {
-              const cloud = await adminClearFamilySpouse(action.familyId, role);
-              if (!cloud.success) {
-                errors.push(`${action.label}: cloud ${cloud.error ?? 'failed'}`);
-                continue;
-              }
-            }
-            done += 1;
-          } else if (action.type === 'unlink_child') {
-            const local = await removeChildFromFamily(action.childId, action.familyId);
-            if (!local.success) {
-              errors.push(`${action.label}: ${local.error ?? 'local failed'}`);
-              continue;
-            }
-            const cloud = await adminUnlinkChild(action.childId, action.familyId);
-            if (!cloud.success) {
-              errors.push(`${action.label}: cloud ${cloud.error ?? 'failed'}`);
-              continue;
-            }
-            done += 1;
+          const step =
+            action.type === 'clear_spouse'
+              ? await clearSpouseStep(action.personId, action.familyId, action.role)
+              : await unlinkChildStep(action.childId, action.familyId);
+          if (!step.success) {
+            errors.push(`${action.label}: ${step.error}`);
+            continue;
           }
+          done += 1;
         } catch (e) {
-          errors.push(
-            `${action.label}: ${e instanceof Error ? e.message : 'unexpected error'}`
-          );
+          errors.push(`${action.label}: ${e instanceof Error ? e.message : 'unexpected error'}`);
         }
       }
-      await refreshFromCloud();
-      if (errors.length === 0) {
+      if (done === plan.actions.length) {
         return {
           success: true as const,
-          message: `Applied ${done}/${plan.actions.length} fix step(s) for ${plan.personName}.`,
+          message: `Applied ${done} fix step${done === 1 ? '' : 's'} for ${plan.personName}.`,
         };
       }
       if (done === 0) {
-        return {
-          success: false as const,
-          error: errors.slice(0, 3).join('\n'),
-        };
+        return { success: false as const, error: errors.slice(0, 3).join('\n') || 'No steps applied' };
       }
       return {
         success: true as const,
-        message: `Applied ${done}/${plan.actions.length}. Some steps failed:\n${errors.slice(0, 3).join('\n')}`,
+        message: `Applied ${done}/${plan.actions.length}. Remaining:\n${errors.slice(0, 3).join('\n')}`,
       };
     },
-    [clearPersonAsSpouseFromFamily, removeChildFromFamily, refreshFromCloud]
+    [clearSpouseStep, unlinkChildStep]
+  );
+
+  const applyOneClickPlan = useCallback(
+    async (plan: OneClickFixPlan) => {
+      const familyIdsFromActions = (
+        actions: Array<{ family?: string; familyId?: string }>
+      ) =>
+        Array.from(
+          new Set(
+            actions
+              .map((a) => a.familyId || a.family || '')
+              .filter(Boolean)
+          )
+        );
+
+      const cloud = await adminFixPersonGenerationLinks(plan.personId);
+      if (cloud.success) {
+        await mirrorCloudActions(cloud.actions ?? []);
+        const famIds = familyIdsFromActions([
+          ...(cloud.actions ?? []),
+          ...plan.actions.map((a) => ({ familyId: a.familyId })),
+        ]);
+        try {
+          if (famIds.length > 0) await refreshLinkTargets(famIds, [plan.personId]);
+          else await refreshFromCloud({ force: true });
+        } catch {
+          // ignore
+        }
+        if (cloud.alreadyClean || (cloud.actionCount ?? 0) === 0) {
+          return {
+            success: true as const,
+            message: `${cloud.personName || plan.personName} is already clean in the cloud.`,
+          };
+        }
+        const lines = (cloud.actions ?? [])
+          .map((a) => a.label)
+          .filter(Boolean)
+          .slice(0, 6);
+        return {
+          success: true as const,
+          message: [
+            `Cloud applied ${cloud.actionCount} fix step${cloud.actionCount === 1 ? '' : 's'} for ${cloud.personName || plan.personName}.`,
+            ...lines,
+          ].join('\n'),
+        };
+      }
+      if (cloud.missing) {
+        const local = await applyLocalPlan(plan);
+        if (local.success) {
+          try {
+            await refreshLinkTargets(familyIdsFromActions(plan.actions), [plan.personId]);
+          } catch {
+            // ignore
+          }
+        }
+        return local;
+      }
+      return { success: false as const, error: cloud.error ?? 'Cloud fix failed' };
+    },
+    [mirrorCloudActions, applyLocalPlan, refreshFromCloud, refreshLinkTargets]
   );
 
   const runOneClickFix = useCallback(() => {
@@ -348,13 +452,14 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
                 Alert.alert('Fix failed', result.error ?? 'Unknown error');
                 return;
               }
+              onFixed?.(personId);
               Alert.alert('Done', result.message);
             })();
           },
         },
       ]
     );
-  }, [treeData, personId, applyOneClickPlan]);
+  }, [treeData, personId, applyOneClickPlan, onFixed]);
 
   const oneClickPlan = useMemo(() => {
     if (!treeData) return null;
