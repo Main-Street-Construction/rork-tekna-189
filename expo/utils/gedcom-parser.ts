@@ -863,6 +863,29 @@ function tokenizeSearch(value: string): string[] {
   return normalizeSearchText(value).split(' ').filter(Boolean);
 }
 
+/** Bounded Levenshtein — bail once past maxDist (keeps large-tree search snappy). */
+function editDistanceBounded(a: string, b: string, maxDist: number): number {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
+  if (a.length === 0) return b.length;
+  if (b.length === 0) return a.length;
+
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      const v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      cur.push(v);
+      if (v < rowMin) rowMin = v;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
 type SearchIndexEntry = {
   person: GedcomIndividual;
   firstName: string;
@@ -932,27 +955,39 @@ export function prewarmSearchIndex(data: FamilyTreeData): void {
 }
 
 function candidateIndices(index: SearchIndex, queryTokens: string[]): number[] | null {
-  // Use the longest token's 2-char prefix — usually the most selective.
+  // Use the most selective 2-char prefix bucket. A single typo'd token must NOT
+  // zero the whole query (old bug: missing prefix → return []).
   let best: number[] | null = null;
   for (let i = 0; i < queryTokens.length; i++) {
     const qt = queryTokens[i];
     if (qt.length < 2) continue;
     const bucket = index.byPrefix.get(qt.slice(0, 2));
-    if (!bucket) return []; // prefix miss → no candidates
+    if (!bucket || bucket.length === 0) continue;
     if (!best || bucket.length < best.length) best = bucket;
   }
-  // Only use the bucket if it meaningfully prunes the scan.
-  if (best && best.length < index.entries.length * 0.55) return best;
+  // No usable prefix → full scan so edit-distance soft match can still hit.
+  if (!best) return null;
+  if (best.length < index.entries.length * 0.55) return best;
   return null;
 }
 
-/** Fast token score — no edit-distance on the hot path. */
+/** Token score with light typo tolerance (soft search from v11 / admin console). */
 function scoreTokenFast(queryToken: string, candidate: string): number {
   if (!candidate) return 0;
   if (candidate === queryToken) return 100;
   if (candidate.startsWith(queryToken)) return 85;
   if (queryToken.length >= 3 && candidate.includes(queryToken)) return 55;
   if (queryToken.startsWith(candidate) && candidate.length >= 3) return 45;
+  // 1-edit typos: "Jakc"→"jack", "Garbr"→"garber"
+  if (queryToken.length >= 3 && candidate.length >= 3) {
+    const d1 = editDistanceBounded(queryToken, candidate, 1);
+    if (d1 === 1) return 60;
+  }
+  // 2-edit only for longer tokens (avoids "ann"≈"amy" noise)
+  if (queryToken.length >= 5 && candidate.length >= 5) {
+    const d2 = editDistanceBounded(queryToken, candidate, 2);
+    if (d2 === 2) return 40;
+  }
   return 0;
 }
 

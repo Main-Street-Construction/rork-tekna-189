@@ -660,7 +660,18 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
 
   const getPerson = useCallback(
     (id: string): GedcomIndividual | undefined => {
-      return treeData?.individuals.get(id);
+      if (!treeData) return undefined;
+      const direct = treeData.individuals.get(id);
+      if (direct) return direct;
+      // Claimed ids and deep links often mix I123 vs @I123@.
+      const stripped = id.trim().replace(/^@/, '').replace(/@$/, '');
+      if (!stripped || stripped === id) return undefined;
+      return (
+        treeData.individuals.get(stripped) ??
+        treeData.individuals.get(`@${stripped}@`) ??
+        treeData.individuals.get(stripped.toUpperCase()) ??
+        treeData.individuals.get(`@${stripped.toUpperCase()}@`)
+      );
     },
     [treeData]
   );

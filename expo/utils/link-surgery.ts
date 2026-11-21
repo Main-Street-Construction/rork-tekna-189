@@ -144,10 +144,21 @@ export type GenerationInversionRow = {
 export function findGenerationInversions(data: FamilyTreeData): GenerationInversionRow[] {
   const rows: GenerationInversionRow[] = [];
 
+  // Index child→families once. The naive per-person family scan is O(people×families).
+  const childFamilyIndex = new Map<string, string[]>();
+  data.families.forEach((family) => {
+    for (const childId of family.childrenIds ?? []) {
+      const list = childFamilyIndex.get(childId);
+      if (list) list.push(family.id);
+      else childFamilyIndex.set(childId, [family.id]);
+    }
+  });
+
   data.individuals.forEach((person) => {
     const spouseFamIds = Array.isArray(person.familiesAsSpouse) ? person.familiesAsSpouse : [];
-    const childFamilies = findChildFamilies(person.id, data);
-    const childFamilyIds = new Set(childFamilies.map((f) => f.id));
+    if (spouseFamIds.length === 0) return;
+
+    const childFamilyIds = new Set(childFamilyIndex.get(person.id) ?? []);
     const siblingIds = new Set(getSiblings(person.id, data).map((s) => s.id));
 
     for (const famId of spouseFamIds) {

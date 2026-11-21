@@ -10,6 +10,7 @@ import {
   Modal,
   KeyboardAvoidingView,
   Platform,
+  ScrollView,
 } from 'react-native';
 import { useColors, type ColorPalette } from '@/contexts/ThemeContext';
 import { useFamilyTree } from '@/contexts/FamilyTreeContext';
@@ -19,6 +20,8 @@ import {
   smellLabel,
   type LinkSmell,
 } from '@/utils/link-surgery';
+import { searchIndividuals } from '@/utils/gedcom-parser';
+import { lookupFamily, lookupIndividual } from '@/utils/gedcom-id';
 import {
   adminClearFamilySpouse,
   adminKeepOnlyChildFamily,
@@ -144,17 +147,64 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
     );
   };
 
-  const submitMove = () => {
+  const resolveMoveFamilyId = (raw: string): string | null => {
+    const hit = lookupFamily(treeData?.families, raw.trim());
+    return hit?.id ?? null;
+  };
+
+  const resolveLinkChildId = (raw: string): string | null => {
+    const hit = lookupIndividual(treeData?.individuals, raw.trim());
+    if (hit) return hit.id;
+    if (!treeData) return null;
+    const soft = searchIndividuals(raw.trim(), treeData);
+    return soft[0]?.id ?? null;
+  };
+
+  const familySearchHits = useMemo(() => {
+    if (!treeData || !moveTarget.trim() || moveTarget.trim().length < 2) return [];
+    const q = moveTarget.trim().toLowerCase();
+    const out: { id: string; label: string }[] = [];
+    treeData.families.forEach((family) => {
+      if (out.length >= 8) return;
+      const husband = family.husbandId ? treeData.individuals.get(family.husbandId) : null;
+      const wife = family.wifeId ? treeData.individuals.get(family.wifeId) : null;
+      const label = [
+        family.id,
+        husband ? displayName(husband) : null,
+        wife ? displayName(wife) : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      if (label.toLowerCase().includes(q) || family.id.toLowerCase().includes(q)) {
+        out.push({ id: family.id, label });
+      }
+    });
+    return out;
+  }, [treeData, moveTarget]);
+
+  const personSearchHits = useMemo(() => {
+    if (!treeData || !linkChildId.trim() || linkChildId.trim().length < 2) return [];
+    return searchIndividuals(linkChildId.trim(), treeData)
+      .slice(0, 8)
+      .map((p) => ({ id: p.id, label: `${displayName(p)} · ${p.id}` }));
+  }, [treeData, linkChildId]);
+
+  const submitMove = (explicitFamilyId?: string) => {
     if (!moveModal) return;
-    const toFamilyId = moveTarget.trim();
+    const toFamilyId = explicitFamilyId ?? resolveMoveFamilyId(moveTarget) ?? moveTarget.trim();
     if (!toFamilyId) {
-      Alert.alert('Missing Family', 'Enter the target family GEDCOM ID (e.g. F123 or @F123@).');
+      Alert.alert('Missing Family', 'Enter a family ID or pick a search hit.');
+      return;
+    }
+    const resolved = resolveMoveFamilyId(toFamilyId) ?? toFamilyId;
+    if (!treeData?.families.has(resolved) && !lookupFamily(treeData?.families, resolved)) {
+      Alert.alert('Not Found', `No local family ${resolved}. Sync or check the ID.`);
       return;
     }
     const { childId, fromFamilyId } = moveModal;
     Alert.alert(
       'Move Child',
-      `Move ${displayName(getPerson(childId), childId)} from ${fromFamilyId} → ${toFamilyId}?`,
+      `Move ${displayName(getPerson(childId), childId)} from ${fromFamilyId} → ${resolved}?`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -163,21 +213,21 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
           onPress: () => {
             setMoveModal(null);
             setMoveTarget('');
-            void run('Child moved', async () => editParentFamily(childId, toFamilyId));
+            void run('Child moved', async () => editParentFamily(childId, resolved));
           },
         },
       ]
     );
   };
 
-  const submitLinkChild = () => {
+  const submitLinkChild = (explicitChildId?: string) => {
     if (!linkModal) return;
-    const childId = linkChildId.trim();
+    const childId = explicitChildId ?? resolveLinkChildId(linkChildId);
     if (!childId) {
-      Alert.alert('Missing Person', 'Enter the child GEDCOM ID to link.');
+      Alert.alert('Missing Person', 'Enter a name or GEDCOM ID, or pick a search hit.');
       return;
     }
-    if (!getPerson(childId)) {
+    if (!getPerson(childId) && !lookupIndividual(treeData?.individuals, childId)) {
       Alert.alert('Not Found', `No local person ${childId}. Sync from cloud or check the ID.`);
       return;
     }
@@ -199,10 +249,50 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
     );
   };
 
+  const fixSpouseOnParentSmells = () => {
+    if (!view) return;
+    const bad = view.spouseFamilies.filter((sf) => sf.smells.includes('spouse_on_parent_family'));
+    if (bad.length === 0) {
+      Alert.alert('Clean', 'No spouse-on-parent-family smells on this person.');
+      return;
+    }
+    Alert.alert(
+      'Fix spouse-on-parent links',
+      `Clear this person as spouse on ${bad.length} parent-family link(s)? Children stay attached.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Fix all',
+          style: 'destructive',
+          onPress: () => {
+            void run(`Cleared ${bad.length} bad spouse link(s)`, async () => {
+              for (const sf of bad) {
+                const role: 'husband' | 'wife' | null =
+                  sf.family.husbandId === personId
+                    ? 'husband'
+                    : sf.family.wifeId === personId
+                      ? 'wife'
+                      : null;
+                if (!role) continue;
+                const local = await clearPersonAsSpouseFromFamily(personId, sf.family.id);
+                if (!local.success) return local;
+                const cloud = await adminClearFamilySpouse(sf.family.id, role);
+                if (!cloud.success) {
+                  return { success: false, error: cloud.error ?? 'Cloud clear spouse failed' };
+                }
+              }
+              return { success: true };
+            });
+          },
+        },
+      ]
+    );
+  };
+
   if (!view) {
     return (
       <View style={styles.card}>
-        <Text style={styles.hint}>Person not in local tree. Sync from cloud, then reopen Map.</Text>
+        <Text style={styles.hint}>Person not in local tree. Sync from cloud, then reopen Links.</Text>
         <TouchableOpacity onPress={onClose}>
           <Text style={styles.link}>Close</Text>
         </TouchableOpacity>
@@ -230,11 +320,18 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
         </TouchableOpacity>
       </View>
       <Text style={styles.id}>{view.person.id}</Text>
-      <TouchableOpacity onPress={() => onOpenPerson(view.person.id)}>
-        <Text style={styles.link}>Open person page</Text>
-      </TouchableOpacity>
       {busy ? <ActivityIndicator style={{ marginTop: 8 }} color={Colors.accent} /> : null}
       {renderSmellChips(view.smells)}
+      {view.smells.includes('spouse_on_parent_family') ||
+      view.spouseFamilies.some((sf) => sf.smells.includes('spouse_on_parent_family')) ? (
+        <TouchableOpacity
+          style={[styles.dangerBtn, { alignSelf: 'flex-start', marginTop: 8 }]}
+          disabled={busy}
+          onPress={fixSpouseOnParentSmells}
+        >
+          <Text style={styles.dangerBtnText}>One-tap: clear spouse-on-parent smells</Text>
+        </TouchableOpacity>
+      ) : null}
 
       <Text style={styles.section}>Parents</Text>
       {view.parents.length === 0 ? (
@@ -298,7 +395,7 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
       ) : (
         view.siblings.slice(0, 40).map((s) => (
           <TouchableOpacity key={s.id} onPress={() => onOpenPerson(s.id)}>
-            <Text style={styles.line}>{displayName(s)} · {s.id}</Text>
+            <Text style={styles.line}>{displayName(s)} · {s.id} · inspect</Text>
           </TouchableOpacity>
         ))
       )}
@@ -379,63 +476,83 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
 
       <Modal visible={!!moveModal} animationType="slide" presentationStyle="pageSheet">
         <KeyboardAvoidingView style={styles.modal} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-          <Text style={styles.modalTitle}>Move child to family</Text>
-          <Text style={styles.hint}>
-            Moving {displayName(getPerson(moveModal?.childId ?? ''), moveModal?.childId ?? '')} from{' '}
-            {moveModal?.fromFamilyId}
-          </Text>
-          <Text style={styles.fieldLabel}>Target family GEDCOM ID</Text>
-          <TextInput
-            style={styles.input}
-            value={moveTarget}
-            onChangeText={setMoveTarget}
-            placeholder="F123 or @F123@"
-            autoCapitalize="characters"
-            autoCorrect={false}
-          />
-          <View style={styles.modalActions}>
-            <TouchableOpacity
-              style={styles.modalCancel}
-              onPress={() => {
-                setMoveModal(null);
-                setMoveTarget('');
-              }}
-            >
-              <Text style={styles.modalCancelText}>Cancel</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.modalSave} onPress={submitMove}>
-              <Text style={styles.modalSaveText}>Move</Text>
-            </TouchableOpacity>
-          </View>
+          <ScrollView keyboardShouldPersistTaps="handled">
+            <Text style={styles.modalTitle}>Move child to family</Text>
+            <Text style={styles.hint}>
+              Moving {displayName(getPerson(moveModal?.childId ?? ''), moveModal?.childId ?? '')} from{' '}
+              {moveModal?.fromFamilyId}
+            </Text>
+            <Text style={styles.fieldLabel}>Family ID or parent name</Text>
+            <TextInput
+              style={styles.input}
+              value={moveTarget}
+              onChangeText={setMoveTarget}
+              placeholder="F123 or parent name…"
+              autoCorrect={false}
+            />
+            {familySearchHits.map((hit) => (
+              <TouchableOpacity
+                key={hit.id}
+                style={styles.hitRow}
+                onPress={() => submitMove(hit.id)}
+              >
+                <Text style={styles.hitText}>{hit.label}</Text>
+              </TouchableOpacity>
+            ))}
+            <View style={styles.modalActions}>
+              <TouchableOpacity
+                style={styles.modalCancel}
+                onPress={() => {
+                  setMoveModal(null);
+                  setMoveTarget('');
+                }}
+              >
+                <Text style={styles.modalCancelText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.modalSave} onPress={() => submitMove()}>
+                <Text style={styles.modalSaveText}>Move</Text>
+              </TouchableOpacity>
+            </View>
+          </ScrollView>
         </KeyboardAvoidingView>
       </Modal>
 
       <Modal visible={!!linkModal} animationType="slide" presentationStyle="pageSheet">
         <KeyboardAvoidingView style={styles.modal} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-          <Text style={styles.modalTitle}>Link child into {linkModal?.familyId}</Text>
-          <Text style={styles.fieldLabel}>Child GEDCOM ID</Text>
-          <TextInput
-            style={styles.input}
-            value={linkChildId}
-            onChangeText={setLinkChildId}
-            placeholder="I123 or @I123@"
-            autoCapitalize="characters"
-            autoCorrect={false}
-          />
-          <View style={styles.modalActions}>
-            <TouchableOpacity
-              style={styles.modalCancel}
-              onPress={() => {
-                setLinkModal(null);
-                setLinkChildId('');
-              }}
-            >
-              <Text style={styles.modalCancelText}>Cancel</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.modalSave} onPress={submitLinkChild}>
-              <Text style={styles.modalSaveText}>Link</Text>
-            </TouchableOpacity>
-          </View>
+          <ScrollView keyboardShouldPersistTaps="handled">
+            <Text style={styles.modalTitle}>Link child into {linkModal?.familyId}</Text>
+            <Text style={styles.fieldLabel}>Name or GEDCOM ID</Text>
+            <TextInput
+              style={styles.input}
+              value={linkChildId}
+              onChangeText={setLinkChildId}
+              placeholder="Name search or I123…"
+              autoCorrect={false}
+            />
+            {personSearchHits.map((hit) => (
+              <TouchableOpacity
+                key={hit.id}
+                style={styles.hitRow}
+                onPress={() => submitLinkChild(hit.id)}
+              >
+                <Text style={styles.hitText}>{hit.label}</Text>
+              </TouchableOpacity>
+            ))}
+            <View style={styles.modalActions}>
+              <TouchableOpacity
+                style={styles.modalCancel}
+                onPress={() => {
+                  setLinkModal(null);
+                  setLinkChildId('');
+                }}
+              >
+                <Text style={styles.modalCancelText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.modalSave} onPress={() => submitLinkChild()}>
+                <Text style={styles.modalSaveText}>Link</Text>
+              </TouchableOpacity>
+            </View>
+          </ScrollView>
         </KeyboardAvoidingView>
       </Modal>
     </View>
@@ -504,6 +621,13 @@ function createStyles(Colors: ColorPalette) {
     smellText: { fontSize: 11, color: Colors.danger, fontWeight: '600' },
     childList: { marginTop: 4, gap: 4 },
     childRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+    hitRow: {
+      paddingVertical: 10,
+      paddingHorizontal: 8,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: Colors.cardBorder,
+    },
+    hitText: { fontSize: 14, color: Colors.text },
     modal: { flex: 1, padding: 20, backgroundColor: Colors.background },
     modalTitle: { fontSize: 18, fontWeight: '700', color: Colors.text, marginBottom: 12 },
     fieldLabel: { fontSize: 12, color: Colors.textSecondary, marginBottom: 4 },

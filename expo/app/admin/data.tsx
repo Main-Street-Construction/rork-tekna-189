@@ -12,7 +12,7 @@ import {
   KeyboardAvoidingView,
   Platform,
 } from 'react-native';
-import { Stack, useRouter } from 'expo-router';
+import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import {
   Search,
   Database,
@@ -43,6 +43,7 @@ import {
 } from '@/utils/family-admin';
 import { findGenerationInversions } from '@/utils/link-surgery';
 import { searchIndividuals } from '@/utils/gedcom-parser';
+import { gedcomIdVariants, lookupIndividual } from '@/utils/gedcom-id';
 import type { GedcomFamily, GedcomIndividual } from '@/types/genealogy';
 import PersonLinkSurgeryPanel from '@/components/PersonLinkSurgeryPanel';
 
@@ -90,7 +91,8 @@ export default function AdminDataScreen() {
   const styles = useMemo(() => createStyles(Colors), [Colors]);
 
   const router = useRouter();
-  const { isAdmin } = useAuth();
+  const params = useLocalSearchParams<{ personId?: string }>();
+  const { isAdmin, profileRow } = useAuth();
   const {
     treeData,
     individualCount,
@@ -103,13 +105,51 @@ export default function AdminDataScreen() {
     getPerson,
   } = useFamilyTree();
 
+  const claimedId = profileRow?.claimed_gedcom_id?.trim() || null;
+  const claimedLookup = useMemo(
+    () => lookupIndividual(treeData?.individuals, claimedId),
+    [treeData, claimedId]
+  );
+  const claimedPerson = claimedLookup?.value ?? (claimedId ? getPerson(claimedId) : undefined);
+  const claimedCanonicalId = claimedLookup?.id ?? claimedId;
+  const claimedRow = useMemo(() => {
+    if (!claimedCanonicalId) return null;
+    if (claimedPerson) {
+      return { ...personToAdminRow(claimedPerson), gedcom_id: claimedCanonicalId };
+    }
+    return {
+      gedcom_id: claimedCanonicalId,
+      first_name: profileRow?.full_name?.split(/\s+/)[0] ?? null,
+      last_name: profileRow?.full_name?.split(/\s+/).slice(1).join(' ') || null,
+      gender: null,
+      birth_date: null,
+      birth_place: null,
+      death_date: null,
+      death_place: null,
+      notes: null,
+    } satisfies AdminIndividualRow;
+  }, [claimedCanonicalId, claimedPerson, profileRow?.full_name]);
+
   const [tab, setTab] = useState<TabKey>('people');
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<AdminIndividualRow[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchMeta, setSearchMeta] = useState<string | null>(null);
+  const searchGenRef = useRef(0);
   const [cloudCounts, setCloudCounts] = useState<{ individuals: number; families: number } | null>(null);
   const [selected, setSelected] = useState<AdminIndividualRow | null>(null);
-  const [inspectPersonId, setInspectPersonId] = useState<string | null>(null);
+  const [inspectPersonId, setInspectPersonId] = useState<string | null>(
+    typeof params.personId === 'string' ? params.personId : null
+  );
+
+  // Deep link from explore/person: /admin/data?personId=I123
+  useEffect(() => {
+    const raw = typeof params.personId === 'string' ? params.personId.trim() : '';
+    if (!raw) return;
+    const hit = lookupIndividual(treeData?.individuals, raw);
+    setInspectPersonId(hit?.id ?? raw);
+    setTab('people');
+  }, [params.personId, treeData]);
   const [mergeKeep, setMergeKeep] = useState<AdminIndividualRow | null>(null);
   const [mergeDuplicate, setMergeDuplicate] = useState<AdminIndividualRow | null>(null);
   const [familyMergeKeep, setFamilyMergeKeep] = useState<GedcomFamily | null>(null);
@@ -131,14 +171,16 @@ export default function AdminDataScreen() {
     if (isAdmin) void loadCloudCounts();
   }, [isAdmin, loadCloudCounts]);
 
+  // Cheap O(families). Safe to keep warm for the banner/Issues count.
   const duplicateGroups = useMemo(
     () => (treeData ? findDuplicateFamilyGroups(treeData) : []),
     [treeData]
   );
 
+  // Heavy scan — only when Issues is open (was freezing People tab on large trees).
   const localInversions = useMemo(
-    () => (treeData ? findGenerationInversions(treeData) : []),
-    [treeData]
+    () => (tab === 'issues' && treeData ? findGenerationInversions(treeData) : []),
+    [tab, treeData]
   );
 
   const loadCloudInversions = useCallback(async () => {
@@ -188,30 +230,114 @@ export default function AdminDataScreen() {
     const q = (rawQuery ?? query).trim();
     if (!q) {
       setResults([]);
+      setSearchMeta(null);
       return;
     }
+    const gen = ++searchGenRef.current;
     setSearching(true);
+    setSearchMeta(null);
+
+    // Direct GEDCOM id hit (I123 / @I123@).
+    const idHits: AdminIndividualRow[] = [];
+    const idHit = lookupIndividual(treeData?.individuals, q);
+    if (idHit) {
+      idHits.push({ ...personToAdminRow(idHit.value), gedcom_id: idHit.id });
+    } else {
+      for (const id of gedcomIdVariants(q)) {
+        const person = getPerson(id);
+        if (person) {
+          idHits.push(personToAdminRow(person));
+          break;
+        }
+      }
+    }
+
+    // Self / claim boost — match profile name, tree name for claim, id, or "me".
+    const selfBoost: AdminIndividualRow[] = [];
+    const qLower = q.toLowerCase();
+    const queryTokens = qLower.split(/\s+/).filter(Boolean);
+    const profileName = (profileRow?.full_name ?? '').toLowerCase();
+    const profileTokens = profileName.split(/\s+/).filter((t) => t.length >= 2);
+    const claimName = claimedPerson
+      ? [claimedPerson.givenName, claimedPerson.surname, claimedPerson.name]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+      : '';
+    const claimTokens = claimName
+      .replace(/[^\p{L}\p{N}\s'-]/gu, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length >= 2);
+    const namePool = Array.from(new Set([...profileTokens, ...claimTokens]));
+    const looksLikeSelf =
+      qLower === 'me' ||
+      qLower === 'myself' ||
+      qLower === 'self' ||
+      (claimedCanonicalId &&
+        gedcomIdVariants(q).some(
+          (id) => id.toLowerCase() === claimedCanonicalId.toLowerCase()
+        )) ||
+      (profileName.length > 0 && (profileName.includes(qLower) || qLower.includes(profileName))) ||
+      (claimName.length > 0 && (claimName.includes(qLower) || qLower.includes(claimName))) ||
+      (namePool.length > 0 &&
+        queryTokens.every((qt) =>
+          namePool.some((pt) => pt.startsWith(qt) || qt.startsWith(pt) || pt.includes(qt) || qt.includes(pt))
+        ));
+    if (looksLikeSelf && claimedRow) {
+      selfBoost.push(claimedRow);
+    }
 
     const localRows = treeData
       ? searchIndividuals(q, treeData).map(personToAdminRow)
       : [];
 
-    // Show local fuzzy hits immediately so typing feels instant.
-    if (localRows.length > 0) {
-      setResults(localRows.slice(0, 50));
+    // If the only thing you typed is a token of your claim's name, force-include claim.
+    if (
+      claimedRow &&
+      selfBoost.length === 0 &&
+      namePool.some((pt) => queryTokens.some((qt) => pt.startsWith(qt) || qt.startsWith(pt)))
+    ) {
+      selfBoost.push(claimedRow);
+    }
+
+    const immediate = mergeAdminRows(selfBoost, mergeAdminRows(idHits, localRows));
+    // Show local/id hits immediately so typing feels instant and cloud can't blank the UI.
+    setResults(immediate.slice(0, 60));
+    if (immediate.length > 0) {
+      setSearchMeta(`${immediate.length} local`);
     }
 
     const { rows: cloudRows, error } = await adminSearchIndividuals(q, 50);
+    if (gen !== searchGenRef.current) return; // stale response
     setSearching(false);
 
-    if (error && localRows.length === 0) {
+    if (error && immediate.length === 0) {
+      setSearchMeta(`Cloud error: ${error}`);
       Alert.alert('Search Error', error);
       return;
     }
 
-    // Prefer cloud field data when both match; keep local-only fuzzy hits.
-    setResults(mergeAdminRows(cloudRows, localRows).slice(0, 60));
-  }, [query, treeData]);
+    // Prefer cloud field data when both match; never drop local/id/self hits.
+    const merged = mergeAdminRows(cloudRows, immediate).slice(0, 60);
+    setResults(merged);
+    setSearchMeta(
+      [
+        immediate.length ? `${immediate.length} local` : null,
+        cloudRows.length ? `${cloudRows.length} cloud` : error ? 'cloud failed' : '0 cloud',
+        merged.length ? `${merged.length} shown` : 'no matches',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    );
+  }, [
+    query,
+    treeData,
+    getPerson,
+    claimedCanonicalId,
+    claimedRow,
+    claimedPerson,
+    profileRow?.full_name,
+  ]);
 
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
@@ -503,18 +629,12 @@ export default function AdminDataScreen() {
             Cloud: {cloudCounts.individuals.toLocaleString()} · {cloudCounts.families.toLocaleString()}
           </Text>
         )}
-        {duplicateGroups.length > 0 || localInversions.length > 0 ? (
+        {duplicateGroups.length > 0 ? (
           <Text style={styles.issueBannerText}>
-            {[
-              duplicateGroups.length
-                ? `${duplicateGroups.length} parallel family group${duplicateGroups.length === 1 ? '' : 's'}`
-                : null,
-              localInversions.length
-                ? `${localInversions.length} generation inversion${localInversions.length === 1 ? '' : 's'}`
-                : null,
-            ]
-              .filter(Boolean)
-              .join(' · ')}
+            {duplicateGroups.length} parallel family group{duplicateGroups.length === 1 ? '' : 's'}
+            {tab === 'issues' && localInversions.length
+              ? ` · ${localInversions.length} generation inversion${localInversions.length === 1 ? '' : 's'}`
+              : ''}
           </Text>
         ) : null}
         <TouchableOpacity onPress={() => void refreshFromCloud()} style={styles.syncRow}>
@@ -529,11 +649,7 @@ export default function AdminDataScreen() {
           { key: 'families' as const, label: 'Families', icon: Users },
           {
             key: 'issues' as const,
-            label: `Issues${
-              duplicateGroups.length + localInversions.length
-                ? ` (${duplicateGroups.length + localInversions.length})`
-                : ''
-            }`,
+            label: `Issues${duplicateGroups.length ? ` (${duplicateGroups.length}+)` : ''}`,
             icon: AlertTriangle,
           },
         ]).map(({ key, label, icon: Icon }) => (
@@ -555,7 +671,7 @@ export default function AdminDataScreen() {
               <Search size={18} color={Colors.textSecondary} />
               <TextInput
                 style={styles.searchInput}
-                placeholder="Any name order, typos OK…"
+                placeholder="Name, ID, or me — any order, typos OK…"
                 placeholderTextColor={Colors.textLight}
                 value={query}
                 onChangeText={setQuery}
@@ -568,6 +684,36 @@ export default function AdminDataScreen() {
                 {searching ? <ActivityIndicator size="small" color={Colors.white} /> : <Text style={styles.searchBtnText}>Go</Text>}
               </TouchableOpacity>
             </View>
+            {searchMeta ? <Text style={styles.searchMeta}>{searchMeta}</Text> : null}
+
+            {claimedRow ? (
+              <View style={styles.selfCard}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.selfLabel}>Your claim</Text>
+                  <Text style={styles.resultName}>
+                    {[claimedRow.first_name, claimedRow.last_name].filter(Boolean).join(' ') || claimedRow.gedcom_id}
+                  </Text>
+                  <Text style={styles.resultId}>{claimedRow.gedcom_id}</Text>
+                </View>
+                <TouchableOpacity
+                  style={styles.mergePickBtn}
+                  onPress={() => setInspectPersonId(claimedRow.gedcom_id)}
+                >
+                  <Link2 size={14} color={Colors.accent} />
+                  <Text style={styles.mergePickText}>Links</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.mergePickBtn}
+                  onPress={() => {
+                    setQuery(claimedRow.gedcom_id);
+                    void handleSearch(claimedRow.gedcom_id);
+                  }}
+                >
+                  <Search size={14} color={Colors.accent} />
+                  <Text style={styles.mergePickText}>Find</Text>
+                </TouchableOpacity>
+              </View>
+            ) : null}
 
             <View style={styles.mergeSection}>
               <Text style={styles.mergeTitle}>Merge Duplicate People</Text>
@@ -595,19 +741,44 @@ export default function AdminDataScreen() {
               </TouchableOpacity>
             </View>
 
-            {inspectPersonId ? (
-              <PersonLinkSurgeryPanel
-                personId={inspectPersonId}
-                onClose={() => setInspectPersonId(null)}
-                onOpenPerson={(id) => {
-                  setInspectPersonId(id);
-                  router.push(`/person/${id}`);
-                }}
-              />
-            ) : null}
+            <Modal
+              visible={!!inspectPersonId}
+              animationType="slide"
+              presentationStyle="pageSheet"
+              onRequestClose={() => setInspectPersonId(null)}
+            >
+              <View style={styles.linkModalShell}>
+                <View style={styles.linkModalHeader}>
+                  <Text style={styles.linkModalTitle}>Person Links</Text>
+                  <TouchableOpacity onPress={() => setInspectPersonId(null)} hitSlop={12}>
+                    <Text style={styles.linkModalClose}>Close</Text>
+                  </TouchableOpacity>
+                </View>
+                {inspectPersonId ? (
+                  <ScrollView contentContainerStyle={styles.linkModalBody}>
+                    <PersonLinkSurgeryPanel
+                      personId={inspectPersonId}
+                      onClose={() => setInspectPersonId(null)}
+                      onOpenPerson={(id) => {
+                        // Stay in surgery — jump the panel to the related person.
+                        const hit = lookupIndividual(treeData?.individuals, id);
+                        setInspectPersonId(hit?.id ?? id);
+                      }}
+                    />
+                  </ScrollView>
+                ) : null}
+              </View>
+            </Modal>
 
-            {results.length === 0 && !searching ? (
-              <Text style={styles.hint}>Search the database, then tap Map for link surgery (parents / spouses / children).</Text>
+            {results.length === 0 && !searching && query.trim() ? (
+              <Text style={styles.hint}>
+                No matches for “{query.trim()}”. Try fewer tokens, a GEDCOM id (I123), or tap Find on Your claim.
+              </Text>
+            ) : null}
+            {results.length === 0 && !searching && !query.trim() ? (
+              <Text style={styles.hint}>
+                Search any name order (typos OK), or open Links on Your claim for link surgery.
+              </Text>
             ) : null}
             {results.map((row) => {
               const name = [row.first_name, row.last_name].filter(Boolean).join(' ') || row.gedcom_id;
@@ -620,7 +791,7 @@ export default function AdminDataScreen() {
                   </TouchableOpacity>
                   <TouchableOpacity style={styles.mergePickBtn} onPress={() => setInspectPersonId(row.gedcom_id)}>
                     <Link2 size={14} color={Colors.accent} />
-                    <Text style={styles.mergePickText}>Map</Text>
+                    <Text style={styles.mergePickText}>Links</Text>
                   </TouchableOpacity>
                   <TouchableOpacity style={styles.mergePickBtn} onPress={() => setMergeKeep(row)}>
                     <Text style={styles.mergePickText}>Keep</Text>
@@ -851,6 +1022,19 @@ function createStyles(Colors: ColorPalette) {
   searchInput: { flex: 1, fontSize: 15, color: Colors.text, paddingVertical: 12 },
   searchBtn: { backgroundColor: Colors.accent, paddingHorizontal: 16, paddingVertical: 8, borderRadius: 8 },
   searchBtnText: { color: Colors.white, fontWeight: '600' as const },
+  searchMeta: { fontSize: 11, color: Colors.textLight, marginBottom: 8, marginTop: -4 },
+  selfCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginBottom: 12,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: Colors.accent,
+    backgroundColor: Colors.card,
+  },
+  selfLabel: { fontSize: 11, fontWeight: '700' as const, color: Colors.accent, textTransform: 'uppercase' as const, marginBottom: 2 },
   scrollContent: { paddingHorizontal: 16, paddingBottom: 40 },
   mergeSection: { marginBottom: 16, padding: 14, backgroundColor: Colors.card, borderRadius: 12, borderWidth: 1, borderColor: Colors.cardBorder },
   mergeTitle: { fontSize: 16, fontWeight: '700' as const, color: Colors.text, marginBottom: 6 },
@@ -890,6 +1074,19 @@ function createStyles(Colors: ColorPalette) {
   smallBtnDanger: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1, borderColor: 'rgba(196, 92, 74, 0.3)', backgroundColor: 'rgba(196, 92, 74, 0.08)' },
   smallBtnDangerText: { fontSize: 12, color: Colors.danger, fontWeight: '600' as const },
   issueGroup: { marginBottom: 16, padding: 12, borderRadius: 12, borderWidth: 1, borderColor: 'rgba(196, 92, 74, 0.25)', backgroundColor: Colors.card },
+  linkModalShell: { flex: 1, backgroundColor: Colors.background, paddingTop: Platform.OS === 'ios' ? 12 : 0 },
+  linkModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: Colors.cardBorder,
+  },
+  linkModalTitle: { fontSize: 17, fontWeight: '700' as const, color: Colors.text },
+  linkModalClose: { fontSize: 15, fontWeight: '600' as const, color: Colors.accent },
+  linkModalBody: { padding: 16, paddingBottom: 40 },
   modal: { flex: 1, padding: 20, backgroundColor: Colors.background },
   modalTitle: { fontSize: 18, fontWeight: '700' as const, color: Colors.text, marginBottom: 16 },
   fieldGroup: { marginBottom: 12 },

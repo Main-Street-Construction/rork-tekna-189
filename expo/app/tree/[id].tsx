@@ -1,13 +1,13 @@
 import React, { useCallback, useMemo } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator } from 'react-native';
-import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import { Stack, useLocalSearchParams, useRouter, type Href } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
-import { ArrowLeft, User } from 'lucide-react-native';
+import { ArrowLeft, Home, Link, User } from 'lucide-react-native';
 import { useColors, type ColorPalette } from '@/contexts/ThemeContext';
 import { useFamilyTree } from '@/contexts/FamilyTreeContext';
 import TreeExplorerCanvas from '@/components/TreeExplorerCanvas';
-import { navigateBack } from '@/utils/navigation';
+import { navigateBack, navigateHome } from '@/utils/navigation';
 import type { GedcomIndividual } from '@/types/genealogy';
 
 export default function TreeExplorerScreen() {
@@ -17,7 +17,7 @@ export default function TreeExplorerScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const insets = useSafeAreaInsets();
-  const { treeData, getPerson, isReady } = useFamilyTree();
+  const { treeData, getPerson, isReady, isAdmin } = useFamilyTree();
 
   const person = useMemo(() => (id ? getPerson(id) : undefined), [id, getPerson]);
 
@@ -61,6 +61,26 @@ export default function TreeExplorerScreen() {
             Explore connections
           </Text>
         </View>
+        <TouchableOpacity
+          onPress={() => navigateHome(router)}
+          style={styles.headerBtn}
+          hitSlop={12}
+          accessibilityLabel="Home"
+        >
+          <Home size={20} color={Colors.accent} />
+        </TouchableOpacity>
+        {isAdmin && person ? (
+          <TouchableOpacity
+            onPress={() =>
+              router.push(`/admin/data?personId=${encodeURIComponent(person.id)}` as Href)
+            }
+            style={styles.headerBtn}
+            hitSlop={12}
+            accessibilityLabel="Admin person links"
+          >
+            <Link size={20} color={Colors.accent} />
+          </TouchableOpacity>
+        ) : null}
         {person ? (
           <TouchableOpacity
             onPress={() => router.push(`/person/${person.id}`)}

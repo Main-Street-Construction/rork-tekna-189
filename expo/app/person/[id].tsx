@@ -686,6 +686,19 @@ export default function PersonDetailScreen() {
               <Text style={styles.addChildBtnText}>Spouse</Text>
             </TouchableOpacity>
           </View>
+          {isAdmin ? (
+            <TouchableOpacity
+              style={styles.adminLinksBtn}
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+                router.push(`/admin/data?personId=${encodeURIComponent(person.id)}` as Href);
+              }}
+              activeOpacity={0.7}
+            >
+              <Link size={18} color={Colors.white} />
+              <Text style={styles.adminLinksBtnText}>Admin · Person Links</Text>
+            </TouchableOpacity>
+          ) : null}
           <View style={styles.dangerActions}>
             <TouchableOpacity style={styles.dangerBtn} onPress={handleMergePerson} activeOpacity={0.7}>
               <GitMerge size={16} color={Colors.accent} />
@@ -700,7 +713,7 @@ export default function PersonDetailScreen() {
           </View>
           <Text style={styles.actionHint}>
             {isAdmin
-              ? 'Edit names, add children, link spouses, or merge/delete duplicates.'
+              ? 'Edit names, fix links, merge/delete duplicates — Person Links opens full surgery.'
               : 'Suggest edits, merges, or deletes — changes go to admins for approval; track them under Profile → My Edits.'}
           </Text>
 
@@ -1019,6 +1032,22 @@ function createStyles(Colors: ColorPalette) {
     paddingHorizontal: 16,
     marginTop: 24,
     gap: 12,
+  },
+  adminLinksBtn: {
+    marginHorizontal: 16,
+    marginTop: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: Colors.text,
+    paddingVertical: 14,
+    borderRadius: 14,
+    gap: 8,
+  },
+  adminLinksBtnText: {
+    fontSize: 14,
+    fontWeight: '700' as const,
+    color: Colors.white,
   },
   actionHint: {
     marginHorizontal: 20,

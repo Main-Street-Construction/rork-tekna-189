@@ -38,22 +38,28 @@ export function navigateBack(
   router.navigate(fallbackRoute);
 }
 
-/** Jump to Search tab and clear any person/modal stack above tabs. */
+/** Jump to Search tab and clear any person/modal/tree stack above tabs. */
 export function navigateHome(router: BackCapableRouter) {
   const home: '/(tabs)/(search)' = '/(tabs)/(search)';
 
+  // Pop every dismissible screen first — dismissTo alone is flaky after deep
+  // person→person→tree stacks on some Expo Router builds.
   try {
-    if (typeof router.dismissTo === 'function') {
-      router.dismissTo(home);
-      return;
+    if (typeof router.dismissAll === 'function' && typeof router.canDismiss === 'function') {
+      let guard = 0;
+      while (router.canDismiss() && guard < 20) {
+        router.dismiss();
+        guard += 1;
+      }
     }
   } catch {
     // fall through
   }
 
   try {
-    if (typeof router.dismissAll === 'function' && typeof router.canDismiss === 'function' && router.canDismiss()) {
-      router.dismissAll();
+    if (typeof router.dismissTo === 'function') {
+      router.dismissTo(home);
+      return;
     }
   } catch {
     // fall through
