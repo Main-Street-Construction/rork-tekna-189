@@ -35,9 +35,6 @@ import {
   adminAuditGenerationInversions,
   adminAuditIntegritySummary,
   adminAuditRoleConsistency,
-  adminHealRoleConsistency,
-  adminFixAllGenerationInversions,
-  adminHealMultiParentChildren,
   adminAuditMultiFamilyChildren,
   type AdminIndividualRow,
   type GenerationInversionAuditRow,
@@ -52,7 +49,7 @@ const BAD_LINK_ISSUE_TYPES = new Set([
   'stale_spouse_member_row',
   'spouse_and_child_same_family',
 ]);
-import { getCloudCounts, upsertFamilyInSupabase } from '@/lib/supabase-db';
+import { getCloudCounts } from '@/lib/supabase-db';
 import {
   displayName,
   findDuplicateFamilyGroups,
@@ -117,7 +114,6 @@ export default function AdminDataScreen() {
     mergeIndividualsInTree,
     mergeFamiliesInTree,
     deleteFamilyFromTree,
-    consolidateParallelFamilies,
     getPerson,
   } = useFamilyTree();
 
@@ -174,7 +170,6 @@ export default function AdminDataScreen() {
   const [editFields, setEditFields] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [familyQuery, setFamilyQuery] = useState('');
-  const [resyncingFamilyId, setResyncingFamilyId] = useState<string | null>(null);
   const [cloudInversions, setCloudInversions] = useState<GenerationInversionAuditRow[]>([]);
   const [loadingInversions, setLoadingInversions] = useState(false);
   const [integrityCounts, setIntegrityCounts] = useState<Record<string, number> | null>(null);
@@ -325,212 +320,6 @@ export default function AdminDataScreen() {
       clearTimeout(timer);
     };
   }, [isAdmin, tab, treeData, loadCloudInversions, loadIntegritySummary]);
-
-  const runHealRoleConsistency = useCallback(() => {
-    void (async () => {
-      setIntegrityBusy(true);
-      const preview = await adminHealRoleConsistency(true);
-      setIntegrityBusy(false);
-      if (!preview.success) {
-        Alert.alert('Heal unavailable', preview.error ?? 'Unknown error');
-        return;
-      }
-      const raw = preview.raw ?? {};
-      const h = Number(raw.would_clear_broken_husband_fk ?? 0);
-      const w = Number(raw.would_clear_broken_wife_fk ?? 0);
-      const stale = Number(raw.would_delete_stale_spouse_member_rows ?? 0);
-      const total = h + w + stale;
-      if (total === 0) {
-        const multi = integrityCounts?.children_in_multiple_families ?? 0;
-        Alert.alert(
-          'Nothing for this heal',
-          multi > 0
-            ? `No broken spouse FKs or stale spouse rows.\n\nYou still have ${multi} multi-parent kids — use “Heal multi-parent kids” for those.`
-            : 'No broken spouse FKs or stale husband/wife member rows.'
-        );
-        await loadIntegritySummary();
-        return;
-      }
-      Alert.alert(
-        'Heal role consistency',
-        [
-          `Clear broken husband FKs: ${h}`,
-          `Clear broken wife FKs: ${w}`,
-          `Delete stale spouse member rows: ${stale}`,
-          '',
-          'Does not merge people. Bare I### ≠ @I###@.',
-          'Does not fix generation inversions.',
-        ].join('\n'),
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: `Apply (${total})`,
-            style: 'destructive',
-            onPress: () => {
-              void (async () => {
-                setIntegrityBusy(true);
-                const applied = await adminHealRoleConsistency(false);
-                if (applied.success) {
-                  await refreshFromCloud({ force: true });
-                  await loadIntegritySummary();
-                }
-                setIntegrityBusy(false);
-                Alert.alert(
-                  applied.success ? 'Healed' : 'Heal failed',
-                  applied.success
-                    ? [
-                        `Broken husband FKs cleared: ${applied.raw?.cleared_broken_husband_fk ?? h}`,
-                        `Broken wife FKs cleared: ${applied.raw?.cleared_broken_wife_fk ?? w}`,
-                        `Stale spouse member rows deleted: ${applied.raw?.deleted_stale_spouse_member_rows ?? stale}`,
-                      ].join('\n')
-                    : applied.error ?? 'Unknown error'
-                );
-              })();
-            },
-          },
-        ]
-      );
-    })();
-  }, [refreshFromCloud, loadIntegritySummary, integrityCounts]);
-
-  const runFixAllGenerationInversions = useCallback(() => {
-    void (async () => {
-      setIntegrityBusy(true);
-      const preview = await adminFixAllGenerationInversions(true, 500);
-      setIntegrityBusy(false);
-      if (!preview.success) {
-        Alert.alert('Bulk fix unavailable', preview.error ?? 'Unknown error');
-        return;
-      }
-      const count = Number(preview.raw?.people_count ?? 0);
-      if (count === 0) {
-        const multi = integrityCounts?.children_in_multiple_families ?? 0;
-        Alert.alert(
-          'No generation inversions',
-          multi > 0
-            ? `None found.\n\nYou still have ${multi} multi-parent kids — use “Heal multi-parent kids”.`
-            : 'Cloud found no spouse-on-parent or sibling-as-child cases.'
-        );
-        await loadCloudInversions();
-        await loadIntegritySummary();
-        return;
-      }
-      const sample = Array.isArray(preview.raw?.people)
-        ? (preview.raw!.people as { person?: string; name?: string }[])
-            .slice(0, 8)
-            .map((p) => `· ${p.name || p.person}`)
-            .join('\n')
-        : '';
-      Alert.alert(
-        'Fix all generation inversions',
-        [
-          `Would fix ${count} people (cloud).`,
-          sample ? `\n${sample}${count > 8 ? '\n· …' : ''}` : '',
-          '',
-          'Clears wrong spouse roles and unlinks siblings wrongly listed as children. Does not merge people.',
-        ]
-          .filter(Boolean)
-          .join('\n'),
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: `Apply (${count})`,
-            style: 'destructive',
-            onPress: () => {
-              void (async () => {
-                setIntegrityBusy(true);
-                const applied = await adminFixAllGenerationInversions(false, 500);
-                if (applied.success) {
-                  await refreshFromCloud({ force: true });
-                  await loadCloudInversions();
-                  await loadIntegritySummary();
-                }
-                setIntegrityBusy(false);
-                Alert.alert(
-                  applied.success ? 'Inversions fixed' : 'Bulk fix failed',
-                  applied.success
-                    ? [
-                        `People fixed: ${applied.raw?.fixed ?? 0}`,
-                        `Failed: ${applied.raw?.failed ?? 0}`,
-                        `Link actions: ${applied.raw?.actions_total ?? 0}`,
-                      ].join('\n')
-                    : applied.error ?? 'Unknown error'
-                );
-              })();
-            },
-          },
-        ]
-      );
-    })();
-  }, [refreshFromCloud, loadCloudInversions, loadIntegritySummary, integrityCounts]);
-
-  const runHealMultiParentChildren = useCallback(() => {
-    void (async () => {
-      setIntegrityBusy(true);
-      const preview = await adminHealMultiParentChildren(true, 500);
-      setIntegrityBusy(false);
-      if (!preview.success) {
-        Alert.alert('Multi-parent heal unavailable', preview.error ?? 'Unknown error');
-        return;
-      }
-      const before = Number(preview.raw?.multi_parent_before ?? 0);
-      const would = Number(preview.raw?.would_auto_fix ?? 0);
-      const review = Number(preview.raw?.needs_review ?? 0);
-      if (before === 0) {
-        Alert.alert('No multi-parent kids', 'Every child is linked to at most one family.');
-        await loadIntegritySummary();
-        return;
-      }
-      if (would === 0) {
-        Alert.alert(
-          'Needs manual review',
-          `${before} kids have multiple parent families, but none are safe auto-fixes (conflicting parent couples).\n\nOpen a child in link surgery and keep only the correct family.`
-        );
-        await loadIntegritySummary();
-        return;
-      }
-      Alert.alert(
-        'Heal multi-parent kids',
-        [
-          `Kids with multiple parent families: ${before}`,
-          `Safe auto-fix (keep richest compatible family): ${would}`,
-          `Leave for review (conflicting parents): ${review}`,
-          '',
-          'Also dedupes membership rows and collapses parallel families first.',
-        ].join('\n'),
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: `Apply (${would})`,
-            style: 'destructive',
-            onPress: () => {
-              void (async () => {
-                setIntegrityBusy(true);
-                const applied = await adminHealMultiParentChildren(false, 500);
-                if (applied.success) {
-                  await refreshFromCloud({ force: true });
-                  await loadIntegritySummary();
-                }
-                setIntegrityBusy(false);
-                Alert.alert(
-                  applied.success ? 'Multi-parent heal done' : 'Heal failed',
-                  applied.success
-                    ? [
-                        `Before: ${applied.raw?.multi_parent_before ?? before}`,
-                        `After: ${applied.raw?.multi_parent_after ?? '?'}`,
-                        `Auto-fixed: ${applied.raw?.auto_fixed ?? would}`,
-                        `Still need review: ${applied.raw?.needs_review ?? review}`,
-                        `Extra links removed: ${applied.raw?.removed_other_links ?? 0}`,
-                      ].join('\n')
-                    : applied.error ?? 'Unknown error'
-                );
-              })();
-            },
-          },
-        ]
-      );
-    })();
-  }, [refreshFromCloud, loadIntegritySummary]);
 
   // Families: require a query — never materialize the whole family map.
   useEffect(() => {
@@ -826,7 +615,7 @@ export default function AdminDataScreen() {
     const dupName = [mergeDuplicate.first_name, mergeDuplicate.last_name].filter(Boolean).join(' ');
     Alert.alert(
       'Merge Duplicates',
-      `Keep "${keepName}" and merge "${dupName}" into it?\n\nParallel families with the same parents will also be collapsed.`,
+      `Keep "${keepName}" and merge "${dupName}" into it?\n\nOnly parallel families that include the kept person may collapse. This cannot be undone.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -844,7 +633,7 @@ export default function AdminDataScreen() {
             setMergeDuplicate(null);
             void refreshFromCloud();
             void handleSearch();
-            Alert.alert('Merged', 'Duplicate person merged. Matching parent families were collapsed when found.');
+            Alert.alert('Merged', 'Duplicate person merged.');
           },
         },
       ]
@@ -879,42 +668,6 @@ export default function AdminDataScreen() {
         },
       ]
     );
-  };
-
-  const handleCollapseAllDuplicates = () => {
-    Alert.alert(
-      'Collapse Parallel Families',
-      `Found ${duplicateGroups.length} parent pair${duplicateGroups.length === 1 ? '' : 's'} with more than one family. Merge each group into one family?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Collapse',
-          style: 'destructive',
-          onPress: async () => {
-            setMerging(true);
-            const result = await consolidateParallelFamilies();
-            setMerging(false);
-            if (!result.success) {
-              Alert.alert('Failed', result.error ?? 'Could not collapse families');
-              return;
-            }
-            Alert.alert('Done', `Merged ${result.merged} duplicate famil${result.merged === 1 ? 'y' : 'ies'}.`);
-          },
-        },
-      ]
-    );
-  };
-
-  const resyncFamily = async (family: GedcomFamily) => {
-    setResyncingFamilyId(family.id);
-    const result = await upsertFamilyInSupabase(family);
-    setResyncingFamilyId(null);
-    if (!result.success) {
-      Alert.alert('Upload Failed', result.error ?? 'Could not sync family');
-      return;
-    }
-    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    Alert.alert('Synced', `Family ${family.id} was uploaded to Supabase.`);
   };
 
   const renderFamilyCard = (family: GedcomFamily, showMergePick = true) => {
@@ -964,17 +717,6 @@ export default function AdminDataScreen() {
               </TouchableOpacity>
             </>
           ) : null}
-          <TouchableOpacity
-            style={styles.smallBtn}
-            onPress={() => void resyncFamily(family)}
-            disabled={resyncingFamilyId === family.id}
-          >
-            {resyncingFamilyId === family.id ? (
-              <ActivityIndicator size="small" color={Colors.accent} />
-            ) : (
-              <Text style={styles.smallBtnText}>Re-upload</Text>
-            )}
-          </TouchableOpacity>
           <TouchableOpacity
             style={styles.smallBtnDanger}
             onPress={() => {
@@ -1124,7 +866,9 @@ export default function AdminDataScreen() {
 
             <View style={styles.mergeSection}>
               <Text style={styles.mergeTitle}>Merge Duplicate People</Text>
-              <Text style={styles.hint}>This also collapses families that end up with the same parents.</Text>
+              <Text style={styles.hint}>
+                Use only for confirmed duplicates. Prefer Links for relationship fixes.
+              </Text>
               <View style={styles.mergeRow}>
                 <TouchableOpacity style={styles.mergeSlot} onPress={() => mergeKeep && setMergeKeep(null)}>
                   <Text style={styles.mergeSlotLabel}>Keep</Text>
@@ -1246,13 +990,10 @@ export default function AdminDataScreen() {
         {tab === 'issues' ? (
           <>
             <View style={styles.mergeSection}>
-              <Text style={styles.mergeTitle}>Bad links</Text>
+              <Text style={styles.mergeTitle}>Integrity audit</Text>
               <Text style={styles.hint}>
-                Use the matching tool:{'\n'}
-                · Multi-parent kids → Heal multi-parent kids{'\n'}
-                · Stale spouse rows / broken FKs → Heal broken FKs{'\n'}
-                · Gen. inversions → Fix all generation inversions{'\n'}
-                Missing parents at the tree edge are normal. Never merges people; I123 ≠ @I123@.
+                Read-only scan. Fix one person at a time with Links (or merge two selected families
+                below). Bulk auto-heals were removed so casual clicks cannot rewrite the tree.
               </Text>
               {integrityBusy ? (
                 <ActivityIndicator style={{ marginVertical: 8 }} color={Colors.accent} />
@@ -1286,6 +1027,21 @@ export default function AdminDataScreen() {
                 ))}
               </View>
 
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+                <TouchableOpacity
+                  style={styles.smallBtn}
+                  disabled={integrityBusy}
+                  onPress={() => {
+                    void loadIntegritySummary();
+                    void loadCloudInversions();
+                  }}
+                >
+                  <Text style={styles.smallBtnText}>
+                    {integrityBusy || loadingInversions ? 'Scanning…' : 'Refresh audit'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+
               {integrityRows.length > 0 ? (
                 <>
                   <Text style={[styles.sectionLabel, { marginTop: 10 }]}>
@@ -1307,46 +1063,13 @@ export default function AdminDataScreen() {
                           style={[styles.smallBtn, { alignSelf: 'flex-start', marginTop: 6 }]}
                           onPress={() => setInspectPersonId(row.person_gedcom_id)}
                         >
-                          <Text style={styles.smallBtnText}>Open link surgery</Text>
+                          <Text style={styles.smallBtnText}>Open Links</Text>
                         </TouchableOpacity>
                       ) : null}
                     </View>
                   ))}
                 </>
               ) : null}
-
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
-                <TouchableOpacity
-                  style={styles.smallBtn}
-                  disabled={integrityBusy}
-                  onPress={() => void loadIntegritySummary()}
-                >
-                  <Text style={styles.smallBtnText}>
-                    {integrityBusy ? 'Scanning…' : 'Refresh bad links'}
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.smallBtn}
-                  disabled={integrityBusy}
-                  onPress={runHealMultiParentChildren}
-                >
-                  <Text style={styles.smallBtnText}>Heal multi-parent kids</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.smallBtn}
-                  disabled={integrityBusy}
-                  onPress={runHealRoleConsistency}
-                >
-                  <Text style={styles.smallBtnText}>Heal broken FKs / stale roles</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.smallBtn}
-                  disabled={integrityBusy}
-                  onPress={runFixAllGenerationInversions}
-                >
-                  <Text style={styles.smallBtnText}>Fix all generation inversions</Text>
-                </TouchableOpacity>
-              </View>
 
               {(integrityCounts?.children_in_multiple_families ?? 0) > 0 ||
               multiParentRows.length > 0 ? (
@@ -1357,9 +1080,7 @@ export default function AdminDataScreen() {
                     {multiParentRows.length >= 40 ? ', showing 40' : ''})
                   </Text>
                   <Text style={styles.hint}>
-                    Child linked as child on more than one family. Safe heal keeps the fullest
-                    compatible parent family and drops subset/parentless extras; conflicting couples
-                    stay for link surgery.
+                    Keep the correct parent family in Links (keep-only / unlink). Do not bulk-heal.
                   </Text>
                   {multiParentRows.slice(0, 12).map((row) => {
                     const name =
@@ -1378,7 +1099,7 @@ export default function AdminDataScreen() {
                           style={[styles.smallBtn, { alignSelf: 'flex-start', marginTop: 6 }]}
                           onPress={() => setInspectPersonId(row.child_gedcom_id)}
                         >
-                          <Text style={styles.smallBtnText}>Open link surgery</Text>
+                          <Text style={styles.smallBtnText}>Open Links</Text>
                         </TouchableOpacity>
                       </View>
                     );
@@ -1390,30 +1111,8 @@ export default function AdminDataScreen() {
             <View style={styles.mergeSection}>
               <Text style={styles.mergeTitle}>Generation inversions</Text>
               <Text style={styles.hint}>
-                Spouse on their own parent family, or marriage listing siblings as children. Often
-                empty while multi-parent / stale-role counts are still high — those use different
-                heals above. Per-person One-click fix is in link surgery.
+                Fix each person in Links. One-click fix there only touches that person.
               </Text>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
-                <TouchableOpacity
-                  style={styles.smallBtn}
-                  onPress={() => void loadCloudInversions()}
-                  disabled={loadingInversions || integrityBusy}
-                >
-                  {loadingInversions ? (
-                    <ActivityIndicator size="small" color={Colors.accent} />
-                  ) : (
-                    <Text style={styles.smallBtnText}>Refresh cloud audit</Text>
-                  )}
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.smallBtn}
-                  disabled={integrityBusy}
-                  onPress={runFixAllGenerationInversions}
-                >
-                  <Text style={styles.smallBtnText}>Fix all (cloud)</Text>
-                </TouchableOpacity>
-              </View>
             </View>
 
             {scanningIssues ? (
@@ -1424,7 +1123,7 @@ export default function AdminDataScreen() {
             ) : null}
 
             {!scanningIssues && localInversions.length === 0 && cloudInversions.length === 0 ? (
-              <Text style={styles.hint}>No generation inversions detected locally.</Text>
+              <Text style={styles.hint}>No generation inversions detected.</Text>
             ) : null}
             {!scanningIssues && (localInversions.length > 0 || cloudInversions.length > 0) ? (
               <>
@@ -1444,7 +1143,7 @@ export default function AdminDataScreen() {
                       style={[styles.smallBtn, { alignSelf: 'flex-start', marginTop: 8 }]}
                       onPress={() => setInspectPersonId(row.personId)}
                     >
-                      <Text style={styles.smallBtnText}>Fix roles in link surgery</Text>
+                      <Text style={styles.smallBtnText}>Open Links</Text>
                     </TouchableOpacity>
                   </View>
                 ))}
@@ -1470,7 +1169,7 @@ export default function AdminDataScreen() {
                       style={[styles.smallBtn, { alignSelf: 'flex-start', marginTop: 8 }]}
                       onPress={() => setInspectPersonId(row.person_gedcom_id)}
                     >
-                      <Text style={styles.smallBtnText}>Fix roles in link surgery</Text>
+                      <Text style={styles.smallBtnText}>Open Links</Text>
                     </TouchableOpacity>
                   </View>
                 ))}
@@ -1478,23 +1177,29 @@ export default function AdminDataScreen() {
             ) : null}
 
             <View style={styles.mergeSection}>
-              <Text style={styles.mergeTitle}>Parallel Families</Text>
+              <Text style={styles.mergeTitle}>Parallel families</Text>
               <Text style={styles.hint}>
-                Same parents linked through more than one family ID — usually from a local add/merge. Collapse them to restore a single spouse link.
+                Same parents with more than one family ID. Pick Keep + Dup on one pair, then merge
+                that pair only.
               </Text>
-              <TouchableOpacity
-                style={[styles.mergeBtn, (duplicateGroups.length === 0 || merging) && { opacity: 0.5 }]}
-                disabled={duplicateGroups.length === 0 || merging}
-                onPress={handleCollapseAllDuplicates}
-              >
-                {merging ? (
-                  <ActivityIndicator color={Colors.white} />
-                ) : (
-                  <Text style={styles.mergeBtnText}>
-                    Collapse all ({duplicateGroups.length} group{duplicateGroups.length === 1 ? '' : 's'})
+              {(familyMergeKeep || familyMergeDup) ? (
+                <View style={{ marginTop: 8, gap: 8 }}>
+                  <Text style={styles.familyMeta}>
+                    Keep {familyMergeKeep?.id ?? '—'} · Dup {familyMergeDup?.id ?? '—'}
                   </Text>
-                )}
-              </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.mergeBtn, (!familyMergeKeep || !familyMergeDup || merging) && { opacity: 0.5 }]}
+                    disabled={!familyMergeKeep || !familyMergeDup || merging}
+                    onPress={handleFamilyMerge}
+                  >
+                    {merging ? (
+                      <ActivityIndicator color={Colors.white} />
+                    ) : (
+                      <Text style={styles.mergeBtnText}>Merge selected pair</Text>
+                    )}
+                  </TouchableOpacity>
+                </View>
+              ) : null}
             </View>
 
             {!scanningIssues && duplicateGroups.length === 0 ? (

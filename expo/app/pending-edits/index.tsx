@@ -180,6 +180,7 @@ export default function PendingEditsScreen() {
 
   const router = useRouter();
   const {
+    isAdmin,
     loadPendingEdits,
     reviewPendingEdit,
     getPerson,
@@ -724,6 +725,19 @@ export default function PendingEditsScreen() {
     { key: 'danger', label: 'Danger' },
   ];
 
+  if (!isAdmin) {
+    return (
+      <View style={styles.container}>
+        <Stack.Screen options={{ title: 'Pending Edits' }} />
+        <View style={styles.centered}>
+          <AlertTriangle size={40} color={Colors.textLight} />
+          <Text style={styles.emptyTitle}>Admin access required</Text>
+          <Text style={styles.emptyDesc}>Only admins can review the tree edit queue.</Text>
+        </View>
+      </View>
+    );
+  }
+
   return (
     <View style={styles.container}>
       <Stack.Screen options={{ title: 'Pending Edits', headerStyle: { backgroundColor: Colors.background }, headerTintColor: Colors.text, headerShadowVisible: false }} />
@@ -930,6 +944,7 @@ function createStyles(Colors: ColorPalette) {
   scrollContent: { paddingBottom: 40 },
   centered: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 40, gap: 12 },
   emptyTitle: { fontSize: 18, fontWeight: '600' as const, color: Colors.text },
+  emptyDesc: { fontSize: 14, color: Colors.textSecondary, textAlign: 'center' as const },
   toolbar: { paddingHorizontal: 16, paddingTop: 12, gap: 8 },
   filterRow: { gap: 8 },
   filterChip: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 20, backgroundColor: Colors.card, borderWidth: 1, borderColor: Colors.cardBorder },

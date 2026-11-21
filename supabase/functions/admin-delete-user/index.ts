@@ -83,6 +83,7 @@ Deno.serve(async (req) => {
     }
 
     await admin.from('push_tokens').delete().eq('user_id', targetUserId);
+    await admin.from('pending_edits').delete().eq('submitted_by', targetUserId);
     await admin.from('profiles').delete().eq('id', targetUserId);
 
     const { error: deleteErr } = await admin.auth.admin.deleteUser(targetUserId);

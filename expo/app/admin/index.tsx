@@ -594,7 +594,7 @@ export default function AdminScreen() {
               <Text style={styles.toolTitle}>Genealogy data</Text>
               <Text style={styles.toolCount}>{enabledCount}</Text>
               <View style={styles.toolLinkRow}>
-                <Text style={styles.toolHint}>enabled users · console</Text>
+                <Text style={styles.toolHint}>search · links · audit</Text>
                 <ChevronRight size={12} color={Colors.textLight} />
               </View>
             </TouchableOpacity>

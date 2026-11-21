@@ -4,7 +4,8 @@ const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Headers':
+    'authorization, x-client-info, apikey, content-type, x-tekna-notify-secret',
 };
 
 interface NotifyRequest {
@@ -217,26 +218,52 @@ async function notifyOne(
   return result;
 }
 
+async function resolveCallerUser(
+  supabaseUrl: string,
+  anonKey: string,
+  authHeader: string | null
+): Promise<{ id: string } | null> {
+  if (!authHeader) return null;
+  const callerClient = createClient(supabaseUrl, anonKey || '', {
+    global: { headers: { Authorization: authHeader } },
+  });
+  const { data, error } = await callerClient.auth.getUser();
+  if (error || !data.user) return null;
+  return { id: data.user.id };
+}
+
 async function callerIsAdmin(
   admin: SupabaseClient,
   supabaseUrl: string,
   anonKey: string,
   authHeader: string | null
 ): Promise<boolean> {
-  if (!authHeader) return false;
-  const callerClient = createClient(supabaseUrl, anonKey || '', {
-    global: { headers: { Authorization: authHeader } },
-  });
-  const { data, error } = await callerClient.auth.getUser();
-  if (error || !data.user) return false;
+  const caller = await resolveCallerUser(supabaseUrl, anonKey, authHeader);
+  if (!caller) return false;
 
   const { data: profile } = await admin
     .from('profiles')
     .select('is_admin')
-    .eq('id', data.user.id)
+    .eq('id', caller.id)
     .maybeSingle();
 
   return profile?.is_admin === true;
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let mismatch = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return mismatch === 0;
+}
+
+function hasValidNotifySecret(req: Request): boolean {
+  const expected = Deno.env.get('NOTIFY_WEBHOOK_SECRET') ?? '';
+  if (!expected) return false;
+  const provided = req.headers.get('x-tekna-notify-secret') ?? '';
+  return timingSafeEqual(provided, expected);
 }
 
 Deno.serve(async (req) => {
@@ -255,9 +282,12 @@ Deno.serve(async (req) => {
 
     const body = (await req.json().catch(() => ({}))) as NotifyRequest;
     const admin = createClient(supabaseUrl, serviceRoleKey);
+    const authHeader = req.headers.get('Authorization');
+    const webhookOk = hasValidNotifySecret(req);
 
     // Database Webhook / trigger payload → normalize to user_id
     if (!body.user_id && body.record?.id && (body.table === 'profiles' || !body.table)) {
+      if (!webhookOk) return json({ error: 'Unauthorized' }, 401);
       const record = body.record;
       if (record.is_enabled) {
         return json({ success: true, skipped: 'already_enabled', source: 'webhook' });
@@ -266,7 +296,7 @@ Deno.serve(async (req) => {
     }
 
     if (body.flush_pending) {
-      const allowed = await callerIsAdmin(admin, supabaseUrl, anonKey, req.headers.get('Authorization'));
+      const allowed = await callerIsAdmin(admin, supabaseUrl, anonKey, authHeader);
       if (!allowed) return json({ error: 'Forbidden' }, 403);
 
       const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -305,6 +335,14 @@ Deno.serve(async (req) => {
 
     const userId = body.user_id;
     if (!userId) return json({ error: 'user_id required' }, 400);
+
+    // Trigger/webhook: shared secret. App: JWT must match user_id.
+    if (!webhookOk) {
+      const caller = await resolveCallerUser(supabaseUrl, anonKey, authHeader);
+      if (!caller || caller.id !== userId) {
+        return json({ error: 'Unauthorized' }, 401);
+      }
+    }
 
     let tokens: string[] = [];
     let tokenError: string | undefined;
