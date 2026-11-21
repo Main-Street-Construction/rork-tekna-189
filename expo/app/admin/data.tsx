@@ -32,16 +32,19 @@ import {
   adminSearchIndividuals,
   adminUpdateIndividual,
   adminDeleteIndividual,
+  adminAuditGenerationInversions,
   type AdminIndividualRow,
+  type GenerationInversionAuditRow,
 } from '@/lib/supabase-rpc';
 import { getCloudCounts, upsertFamilyInSupabase } from '@/lib/supabase-db';
 import {
   displayName,
   findDuplicateFamilyGroups,
-  personFamilyMap,
 } from '@/utils/family-admin';
+import { findGenerationInversions } from '@/utils/link-surgery';
 import { searchIndividuals } from '@/utils/gedcom-parser';
 import type { GedcomFamily, GedcomIndividual } from '@/types/genealogy';
+import PersonLinkSurgeryPanel from '@/components/PersonLinkSurgeryPanel';
 
 function personToAdminRow(person: GedcomIndividual): AdminIndividualRow {
   return {
@@ -116,6 +119,8 @@ export default function AdminDataScreen() {
   const [saving, setSaving] = useState(false);
   const [familyQuery, setFamilyQuery] = useState('');
   const [resyncingFamilyId, setResyncingFamilyId] = useState<string | null>(null);
+  const [cloudInversions, setCloudInversions] = useState<GenerationInversionAuditRow[]>([]);
+  const [loadingInversions, setLoadingInversions] = useState(false);
 
   const loadCloudCounts = useCallback(async () => {
     const counts = await getCloudCounts();
@@ -130,6 +135,28 @@ export default function AdminDataScreen() {
     () => (treeData ? findDuplicateFamilyGroups(treeData) : []),
     [treeData]
   );
+
+  const localInversions = useMemo(
+    () => (treeData ? findGenerationInversions(treeData) : []),
+    [treeData]
+  );
+
+  const loadCloudInversions = useCallback(async () => {
+    setLoadingInversions(true);
+    const result = await adminAuditGenerationInversions();
+    setLoadingInversions(false);
+    if (!result.success) {
+      // Local scan still works if v13d is not applied yet.
+      console.warn('[AdminData] generation inversions RPC:', result.error);
+      setCloudInversions([]);
+      return;
+    }
+    setCloudInversions(result.rows);
+  }, []);
+
+  useEffect(() => {
+    if (isAdmin && tab === 'issues') void loadCloudInversions();
+  }, [isAdmin, tab, loadCloudInversions]);
 
   const familyHits = useMemo(() => {
     if (!treeData) return [] as GedcomFamily[];
@@ -156,13 +183,6 @@ export default function AdminDataScreen() {
       })
       .slice(0, 60);
   }, [treeData, familyQuery, getPerson]);
-
-  const inspectMap = useMemo(() => {
-    if (!inspectPersonId || !treeData) return null;
-    return personFamilyMap(inspectPersonId, treeData);
-  }, [inspectPersonId, treeData]);
-
-  const inspectPerson = inspectPersonId ? getPerson(inspectPersonId) : null;
 
   const handleSearch = useCallback(async (rawQuery?: string) => {
     const q = (rawQuery ?? query).trim();
@@ -483,9 +503,18 @@ export default function AdminDataScreen() {
             Cloud: {cloudCounts.individuals.toLocaleString()} · {cloudCounts.families.toLocaleString()}
           </Text>
         )}
-        {duplicateGroups.length > 0 ? (
+        {duplicateGroups.length > 0 || localInversions.length > 0 ? (
           <Text style={styles.issueBannerText}>
-            {duplicateGroups.length} parallel family group{duplicateGroups.length === 1 ? '' : 's'} detected
+            {[
+              duplicateGroups.length
+                ? `${duplicateGroups.length} parallel family group${duplicateGroups.length === 1 ? '' : 's'}`
+                : null,
+              localInversions.length
+                ? `${localInversions.length} generation inversion${localInversions.length === 1 ? '' : 's'}`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
           </Text>
         ) : null}
         <TouchableOpacity onPress={() => void refreshFromCloud()} style={styles.syncRow}>
@@ -498,7 +527,15 @@ export default function AdminDataScreen() {
         {([
           { key: 'people' as const, label: 'People', icon: Search },
           { key: 'families' as const, label: 'Families', icon: Users },
-          { key: 'issues' as const, label: `Issues${duplicateGroups.length ? ` (${duplicateGroups.length})` : ''}`, icon: AlertTriangle },
+          {
+            key: 'issues' as const,
+            label: `Issues${
+              duplicateGroups.length + localInversions.length
+                ? ` (${duplicateGroups.length + localInversions.length})`
+                : ''
+            }`,
+            icon: AlertTriangle,
+          },
         ]).map(({ key, label, icon: Icon }) => (
           <TouchableOpacity
             key={key}
@@ -558,47 +595,19 @@ export default function AdminDataScreen() {
               </TouchableOpacity>
             </View>
 
-            {inspectPerson && inspectMap ? (
-              <View style={styles.inspectCard}>
-                <View style={styles.inspectHeader}>
-                  <Text style={styles.mergeTitle}>Family map · {displayName(inspectPerson)}</Text>
-                  <TouchableOpacity onPress={() => setInspectPersonId(null)}>
-                    <Text style={styles.syncRefresh}>Close</Text>
-                  </TouchableOpacity>
-                </View>
-                <Text style={styles.resultId}>{inspectPerson.id}</Text>
-                <TouchableOpacity style={styles.openPersonBtn} onPress={() => router.push(`/person/${inspectPerson.id}`)}>
-                  <Text style={styles.openPersonText}>Open person page</Text>
-                </TouchableOpacity>
-
-                <Text style={styles.sectionLabel}>As child</Text>
-                {inspectMap.asChild ? (
-                  renderFamilyCard(inspectMap.asChild, false)
-                ) : (
-                  <Text style={styles.hint}>No parent family linked.</Text>
-                )}
-
-                <Text style={styles.sectionLabel}>As spouse / parent</Text>
-                {inspectMap.asSpouse.length === 0 ? (
-                  <Text style={styles.hint}>No spouse families.</Text>
-                ) : (
-                  inspectMap.asSpouse.map(({ family, spouse, children }) => (
-                    <View key={family.id} style={styles.mapBlock}>
-                      <Text style={styles.mapLine}>
-                        Spouse: {displayName(spouse, '—')} · Family {family.id}
-                      </Text>
-                      <Text style={styles.mapLine}>
-                        Children: {children.length ? children.map((c) => displayName(c)).join(', ') : 'none'}
-                      </Text>
-                      {renderFamilyCard(family)}
-                    </View>
-                  ))
-                )}
-              </View>
+            {inspectPersonId ? (
+              <PersonLinkSurgeryPanel
+                personId={inspectPersonId}
+                onClose={() => setInspectPersonId(null)}
+                onOpenPerson={(id) => {
+                  setInspectPersonId(id);
+                  router.push(`/person/${id}`);
+                }}
+              />
             ) : null}
 
             {results.length === 0 && !searching ? (
-              <Text style={styles.hint}>Search the database, then tap Map to inspect family links.</Text>
+              <Text style={styles.hint}>Search the database, then tap Map for link surgery (parents / spouses / children).</Text>
             ) : null}
             {results.map((row) => {
               const name = [row.first_name, row.last_name].filter(Boolean).join(' ') || row.gedcom_id;
@@ -677,6 +686,73 @@ export default function AdminDataScreen() {
 
         {tab === 'issues' ? (
           <>
+            <View style={styles.mergeSection}>
+              <Text style={styles.mergeTitle}>Generation inversions</Text>
+              <Text style={styles.hint}>
+                People attached as a spouse on their parent family, or marriages that list siblings as children — the usual reason siblings appear under Children.
+              </Text>
+              <TouchableOpacity
+                style={[styles.smallBtn, { alignSelf: 'flex-start', marginTop: 8 }]}
+                onPress={() => void loadCloudInversions()}
+                disabled={loadingInversions}
+              >
+                {loadingInversions ? (
+                  <ActivityIndicator size="small" color={Colors.accent} />
+                ) : (
+                  <Text style={styles.smallBtnText}>Refresh cloud audit</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+
+            {localInversions.length === 0 && cloudInversions.length === 0 ? (
+              <Text style={styles.hint}>No generation inversions detected locally.</Text>
+            ) : (
+              <>
+                {localInversions.map((row) => (
+                  <View key={`local-${row.personId}-${row.familyId}-${row.reason}`} style={styles.issueGroup}>
+                    <Text style={styles.mergeTitle}>{row.personName}</Text>
+                    <Text style={styles.familyMeta}>
+                      {row.personId} · {row.familyId} · {row.spouseRole}
+                    </Text>
+                    <Text style={styles.hint}>{row.detail}</Text>
+                    <TouchableOpacity
+                      style={[styles.smallBtn, { alignSelf: 'flex-start', marginTop: 8 }]}
+                      onPress={() => {
+                        setInspectPersonId(row.personId);
+                        setTab('people');
+                      }}
+                    >
+                      <Text style={styles.smallBtnText}>Open link surgery</Text>
+                    </TouchableOpacity>
+                  </View>
+                ))}
+                {cloudInversions.length > 0 ? (
+                  <Text style={[styles.sectionLabel, { marginTop: 8 }]}>Cloud audit rows</Text>
+                ) : null}
+                {cloudInversions.map((row, idx) => (
+                  <View
+                    key={`cloud-${row.person_gedcom_id}-${row.family_gedcom_id}-${row.reason}-${idx}`}
+                    style={styles.issueGroup}
+                  >
+                    <Text style={styles.mergeTitle}>{row.person_name || row.person_gedcom_id}</Text>
+                    <Text style={styles.familyMeta}>
+                      {row.person_gedcom_id} · {row.family_gedcom_id} · {row.spouse_role}
+                    </Text>
+                    <Text style={styles.hint}>{row.detail}</Text>
+                    <TouchableOpacity
+                      style={[styles.smallBtn, { alignSelf: 'flex-start', marginTop: 8 }]}
+                      onPress={() => {
+                        setInspectPersonId(row.person_gedcom_id);
+                        setTab('people');
+                      }}
+                    >
+                      <Text style={styles.smallBtnText}>Open link surgery</Text>
+                    </TouchableOpacity>
+                  </View>
+                ))}
+              </>
+            )}
+
             <View style={styles.mergeSection}>
               <Text style={styles.mergeTitle}>Parallel Families</Text>
               <Text style={styles.hint}>

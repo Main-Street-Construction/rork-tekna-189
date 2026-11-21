@@ -30,6 +30,19 @@ import {
   LoadProgress,
 } from '@/lib/supabase-db';
 import { PendingEdit, PendingEditType } from '@/types/genealogy';
+import { useAuth } from '@/contexts/AuthContext';
+import {
+  adminMergeIndividuals,
+  adminMergeFamilies,
+  adminDeleteFamily,
+  adminDeleteIndividual,
+  getNextGedcomId,
+} from '@/lib/supabase-rpc';
+import {
+  consolidateDuplicateFamilies,
+  findDuplicateFamilyGroups,
+  findFamilyForParents,
+} from '@/utils/family-admin';
 
 function collectEditDependencyIds(edit: PendingEdit): { personIds: string[]; familyIds: string[] } {
   const data = edit.data as Record<string, unknown>;
@@ -87,19 +100,6 @@ function collectEditDependencyIds(edit: PendingEdit): { personIds: string[]; fam
 
   return { personIds: [...personIds], familyIds: [...familyIds] };
 }
-import { useAuth } from '@/contexts/AuthContext';
-import {
-  adminMergeIndividuals,
-  adminMergeFamilies,
-  adminDeleteFamily,
-  adminDeleteIndividual,
-  getNextGedcomId,
-} from '@/lib/supabase-rpc';
-import {
-  consolidateDuplicateFamilies,
-  findDuplicateFamilyGroups,
-  findFamilyForParents,
-} from '@/utils/family-admin';
 
 const STORAGE_KEY = 'family_tree_data';
 const RAW_GEDCOM_KEY = 'raw_gedcom';
@@ -1779,6 +1779,57 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
     [persistTreeData]
   );
 
+  /** Remove one person as husband/wife of a family without deleting children. */
+  const clearPersonAsSpouseFromFamily = useCallback(
+    async (
+      personId: string,
+      familyId: string
+    ): Promise<{ success: boolean; error?: string; clearedRole?: 'husband' | 'wife' }> => {
+      const treeData = treeDataRef.current;
+      if (!treeData) return { success: false, error: 'No tree data loaded' };
+
+      const person = treeData.individuals.get(personId);
+      const family = treeData.families.get(familyId);
+      if (!person) return { success: false, error: 'Person not found: ' + personId };
+      if (!family) return { success: false, error: 'Family not found: ' + familyId };
+
+      let clearedRole: 'husband' | 'wife' | null = null;
+      let nextFamily: GedcomFamily = family;
+      if (family.husbandId === personId) {
+        clearedRole = 'husband';
+        nextFamily = { ...family, husbandId: undefined };
+      } else if (family.wifeId === personId) {
+        clearedRole = 'wife';
+        nextFamily = { ...family, wifeId: undefined };
+      } else {
+        return { success: false, error: 'Person is not a spouse on this family' };
+      }
+
+      const updatedPerson: GedcomIndividual = {
+        ...person,
+        familiesAsSpouse: safeFamiliesAsSpouse(person.familiesAsSpouse).filter((fid) => fid !== familyId),
+      };
+
+      const updatedIndividuals = new Map(treeData.individuals);
+      updatedIndividuals.set(personId, updatedPerson);
+      const updatedFamilies = new Map(treeData.families);
+      updatedFamilies.set(familyId, nextFamily);
+      await persistTreeData({ individuals: updatedIndividuals, families: updatedFamilies });
+
+      const personResult = await updateIndividualInSupabase(updatedPerson);
+      if (!personResult.success) {
+        return { success: false, error: 'Person update failed in cloud: ' + personResult.error };
+      }
+      const famResult = await upsertFamilyInSupabase(nextFamily);
+      if (!famResult.success) {
+        return { success: false, error: 'Family update failed in cloud: ' + famResult.error };
+      }
+
+      return { success: true, clearedRole };
+    },
+    [persistTreeData]
+  );
+
   const loadPendingEdits = useCallback(async (): Promise<PendingEdit[]> => {
     const result = await fetchPendingEdits();
     setPendingEditCount(result.edits.length);
@@ -2064,6 +2115,7 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
     removeChildFromFamily,
     editParentFamily,
     unlinkSpouses,
+    clearPersonAsSpouseFromFamily,
     updateFamily,
     mergeIndividualsInTree,
     deleteIndividualFromTree,
@@ -2086,6 +2138,7 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
     loadPendingEdits, loadMyEdits, reviewPendingEdit, refreshPendingCount, generateNewId, allocateGedcomId,
     addPerson, updatePerson, addChildToFamily, createFamilyAndAddChild, createFamilyWithParents,
     addSpouse, linkExistingSpouses, linkChildToFamily, removeChildFromFamily, editParentFamily, unlinkSpouses,
+    clearPersonAsSpouseFromFamily,
     updateFamily, mergeIndividualsInTree, deleteIndividualFromTree, mergeFamiliesInTree, deleteFamilyFromTree, consolidateParallelFamilies,
     isLoadingFromCloud,
     isBackgroundSyncing, cloudError, loadProgress, lastSyncResult, isDataIncomplete, refreshFromCloud,

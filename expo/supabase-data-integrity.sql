@@ -9,8 +9,13 @@
 --   3. Run expo/supabase-migration-v13c-duplicate-sibling-guard.sql
 --      (blocks linking a second child with same name+birth into the
 --       same family; SQL override for intentional twins below)
---   4. Then run audits/fixes below in the same SQL Editor
+--   4. Run expo/supabase-migration-v13d-link-surgery.sql
+--      (generation-inversion audit + clear husband/wife without
+--       deleting children — fixes "siblings look like children")
+--   5. Then run audits/fixes below in the same SQL Editor
 --      (no JWT needed there; app callers still must be admins)
+--
+-- App: Admin → Data Console → Map (link surgery) or Issues tab
 --
 -- Intentional twins (same name + birth in one family):
 --   SELECT set_config('tekna.allow_duplicate_sibling', 'on', true);
@@ -25,7 +30,7 @@
 --   A. Audit summary + export detail lists
 --   B. admin_dedupe_family_members()          (safe auto)
 --   C. admin_collapse_all_parallel_families() (safe auto)
---   D. Fix wrong parents with unlink/move/keep_only
+--   D. Fix generation inversions + wrong parents (unlink/move/clear spouse)
 --   E. Review likely TRUE duplicates, merge one pair at a time
 --   F. Move / clear wrong notes
 --   G. Re-run audit summary and confirm counts dropped
@@ -43,6 +48,10 @@ SELECT * FROM public.admin_audit_multi_family_children();
 
 -- Same two parents, multiple family rows
 SELECT * FROM public.admin_audit_parallel_families();
+
+-- Siblings showing as children: spouse on own parent family, or
+-- marriage family that lists siblings as kids
+SELECT * FROM public.admin_audit_generation_inversions();
 
 -- BEST: name+birth matches that also share a spouse, parent family, or child
 SELECT * FROM public.admin_audit_likely_true_duplicates();
@@ -75,7 +84,7 @@ SELECT * FROM public.admin_audit_orphan_links();
 -- SELECT public.admin_collapse_all_parallel_families();
 
 -- ------------------------------------------------------------
--- D) FIX WRONG PARENT LINKS (edit IDs, then uncomment)
+-- D) LINK SURGERY (edit IDs, then uncomment)
 -- ------------------------------------------------------------
 
 -- See current parents for one child:
@@ -92,6 +101,11 @@ SELECT * FROM public.admin_audit_orphan_links();
 
 -- Add a missing child link (without removing others):
 -- SELECT public.admin_link_child('I_CHILD', 'F_CORRECT');
+
+-- Clear a person wrongly attached as husband/wife on a family
+-- (keeps children — use when siblings appear under Children):
+-- SELECT public.admin_clear_family_spouse('F_PARENT', 'husband');
+-- SELECT public.admin_clear_family_spouse('F_PARENT', 'wife');
 
 -- ------------------------------------------------------------
 -- E) MERGE DUPLICATE PEOPLE (evidence-backed pairs)

@@ -416,3 +416,34 @@ export async function adminAuditLikelyTrueDuplicates() {
   if (error) return { success: false as const, error: error.message, rows: [] as unknown[] };
   return { success: true as const, rows: (data ?? []) as unknown[] };
 }
+
+export type GenerationInversionAuditRow = {
+  person_gedcom_id: string;
+  person_name: string;
+  family_gedcom_id: string;
+  spouse_role: string;
+  reason: string;
+  detail: string;
+};
+
+/** Spouse on own parent family, or marriage listing siblings as children. */
+export async function adminAuditGenerationInversions() {
+  const { data, error } = await supabase.rpc('admin_audit_generation_inversions');
+  if (error) {
+    return { success: false as const, error: error.message, rows: [] as GenerationInversionAuditRow[] };
+  }
+  return { success: true as const, rows: (data ?? []) as GenerationInversionAuditRow[] };
+}
+
+export async function adminClearFamilySpouse(familyGedcomId: string, which: 'husband' | 'wife') {
+  return adminJsonRpc('admin_clear_family_spouse', {
+    family_gedcom_id: familyGedcomId,
+    which_spouse: which,
+  });
+}
+
+export async function adminAuditMultiFamilyChildren() {
+  const { data, error } = await supabase.rpc('admin_audit_multi_family_children');
+  if (error) return { success: false as const, error: error.message, rows: [] as unknown[] };
+  return { success: true as const, rows: (data ?? []) as unknown[] };
+}
