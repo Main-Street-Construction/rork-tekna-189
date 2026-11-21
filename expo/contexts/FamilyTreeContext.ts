@@ -43,6 +43,7 @@ import {
   findDuplicateFamilyGroups,
   findFamilyForParents,
 } from '@/utils/family-admin';
+import { lookupFamily, lookupIndividual, sameGedcomId } from '@/utils/gedcom-id';
 
 function collectEditDependencyIds(edit: PendingEdit): { personIds: string[]; familyIds: string[] } {
   const data = edit.data as Record<string, unknown>;
@@ -1646,25 +1647,36 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
       const treeData = treeDataRef.current;
       if (!treeData) return { success: false, error: 'No tree data loaded' };
 
-      const child = treeData.individuals.get(childId);
-      const family = treeData.families.get(familyId);
-      if (!child) return { success: false, error: 'Child not found: ' + childId };
-      if (!family) return { success: false, error: 'Family not found: ' + familyId };
+      const childHit = lookupIndividual(treeData.individuals, childId);
+      const familyHit = lookupFamily(treeData.families, familyId);
+      if (!childHit) return { success: false, error: 'Child not found: ' + childId };
+      if (!familyHit) return { success: false, error: 'Family not found: ' + familyId };
+
+      const { id: canonicalChildId, value: child } = childHit;
+      const { id: canonicalFamilyId, value: family } = familyHit;
+
+      const nextKids = (family.childrenIds ?? []).filter((id) => !sameGedcomId(id, canonicalChildId));
+      // Idempotent: already unlinked.
+      if (nextKids.length === (family.childrenIds ?? []).length && !sameGedcomId(child.familyAsChild, canonicalFamilyId)) {
+        return { success: true };
+      }
 
       const updatedFamily: GedcomFamily = {
         ...family,
-        childrenIds: family.childrenIds.filter((id) => id !== childId),
+        childrenIds: nextKids,
       };
       const updatedChild: GedcomIndividual = {
         ...child,
         familiesAsSpouse: safeFamiliesAsSpouse(child.familiesAsSpouse),
-        familyAsChild: child.familyAsChild === familyId ? undefined : child.familyAsChild,
+        familyAsChild: sameGedcomId(child.familyAsChild, canonicalFamilyId)
+          ? undefined
+          : child.familyAsChild,
       };
 
       const updatedIndividuals = new Map(treeData.individuals);
-      updatedIndividuals.set(childId, updatedChild);
+      updatedIndividuals.set(canonicalChildId, updatedChild);
       const updatedFamilies = new Map(treeData.families);
-      updatedFamilies.set(familyId, updatedFamily);
+      updatedFamilies.set(canonicalFamilyId, updatedFamily);
       await persistTreeData({ individuals: updatedIndividuals, families: updatedFamilies });
 
       const childResult = await updateIndividualInSupabase(updatedChild);
@@ -1799,32 +1811,38 @@ export const [FamilyTreeProvider, useFamilyTree] = createContextHook(() => {
       const treeData = treeDataRef.current;
       if (!treeData) return { success: false, error: 'No tree data loaded' };
 
-      const person = treeData.individuals.get(personId);
-      const family = treeData.families.get(familyId);
-      if (!person) return { success: false, error: 'Person not found: ' + personId };
-      if (!family) return { success: false, error: 'Family not found: ' + familyId };
+      const personHit = lookupIndividual(treeData.individuals, personId);
+      const familyHit = lookupFamily(treeData.families, familyId);
+      if (!personHit) return { success: false, error: 'Person not found: ' + personId };
+      if (!familyHit) return { success: false, error: 'Family not found: ' + familyId };
+
+      const { id: canonicalPersonId, value: person } = personHit;
+      const { id: canonicalFamilyId, value: family } = familyHit;
 
       let clearedRole: 'husband' | 'wife' | null = null;
       let nextFamily: GedcomFamily = family;
-      if (family.husbandId === personId) {
+      if (sameGedcomId(family.husbandId, canonicalPersonId)) {
         clearedRole = 'husband';
         nextFamily = { ...family, husbandId: undefined };
-      } else if (family.wifeId === personId) {
+      } else if (sameGedcomId(family.wifeId, canonicalPersonId)) {
         clearedRole = 'wife';
         nextFamily = { ...family, wifeId: undefined };
       } else {
-        return { success: false, error: 'Person is not a spouse on this family' };
+        // Already cleared — treat as success (idempotent one-click).
+        return { success: true };
       }
 
       const updatedPerson: GedcomIndividual = {
         ...person,
-        familiesAsSpouse: safeFamiliesAsSpouse(person.familiesAsSpouse).filter((fid) => fid !== familyId),
+        familiesAsSpouse: safeFamiliesAsSpouse(person.familiesAsSpouse).filter(
+          (fid) => !sameGedcomId(fid, canonicalFamilyId)
+        ),
       };
 
       const updatedIndividuals = new Map(treeData.individuals);
-      updatedIndividuals.set(personId, updatedPerson);
+      updatedIndividuals.set(canonicalPersonId, updatedPerson);
       const updatedFamilies = new Map(treeData.families);
-      updatedFamilies.set(familyId, nextFamily);
+      updatedFamilies.set(canonicalFamilyId, nextFamily);
       await persistTreeData({ individuals: updatedIndividuals, families: updatedFamilies });
 
       const personResult = await updateIndividualInSupabase(updatedPerson);

@@ -40,7 +40,7 @@ function SearchScreenContent() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const params = useLocalSearchParams<{ q?: string }>();
-  const { hasData, search, individualCount, familyCount, isReady, treeData, isBackgroundSyncing, isLoadingFromCloud, loadProgress, cloudError, isDataIncomplete, lastSyncResult, refreshFromCloud } = useFamilyTree();
+  const { hasData, search, individualCount, familyCount, isReady, treeData, getPerson, isBackgroundSyncing, isLoadingFromCloud, loadProgress, cloudError, isDataIncomplete, lastSyncResult, refreshFromCloud } = useFamilyTree();
   const { profile, hasClaimed } = useProfile();
   const { addEntry } = useSearchHistory();
   const [query, setQuery] = useState<string>('');
@@ -59,8 +59,29 @@ function SearchScreenContent() {
     (text: string) => {
       try {
         let found = search(text);
-        if (hasClaimed && profile?.rootPersonId) {
-          found = found.filter((p) => p.id !== profile.rootPersonId);
+        // Always keep claimed person visible — previously filtered out, so own-name search
+        // returned empty when the only hit was you. Also pin on nickname / "me".
+        const claimId = profile?.rootPersonId;
+        if (hasClaimed && claimId) {
+          const me = getPerson(claimId);
+          if (me) {
+            const q = text.trim().toLowerCase();
+            const tokens = q.split(/\s+/).filter(Boolean);
+            const pool = [me.givenName, me.surname, me.name, profile?.rootPersonName]
+              .filter(Boolean)
+              .join(' ')
+              .toLowerCase();
+            const profileName = (profile?.rootPersonName ?? '').toLowerCase();
+            const looksLikeMe =
+              q === 'me' ||
+              q === 'myself' ||
+              (profileName.length > 0 && (profileName.includes(q) || q.includes(profileName))) ||
+              tokens.some((t) => t.length >= 2 && pool.includes(t));
+            const already = found.some((p) => p.id === me.id);
+            if (looksLikeMe || already) {
+              found = [me, ...found.filter((p) => p.id !== me.id)];
+            }
+          }
         }
         setResults(found);
         setHasSearched(true);
@@ -69,7 +90,7 @@ function SearchScreenContent() {
         setHasSearched(true);
       }
     },
-    [search, hasClaimed, profile?.rootPersonId]
+    [search, hasClaimed, profile?.rootPersonId, profile?.rootPersonName, getPerson]
   );
 
   const handleSearch = useCallback(

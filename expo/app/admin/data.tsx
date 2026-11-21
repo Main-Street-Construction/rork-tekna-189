@@ -76,7 +76,7 @@ function mergeAdminRows(primary: AdminIndividualRow[], secondary: AdminIndividua
 function tokensMatchHaystack(query: string, haystack: string): boolean {
   const tokens = query
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s'-]/gu, ' ')
+    .replace(/[^a-z0-9\s'-]+/g, ' ')
     .split(/\s+/)
     .filter(Boolean);
   if (tokens.length === 0) return true;
@@ -171,24 +171,19 @@ export default function AdminDataScreen() {
     if (isAdmin) void loadCloudCounts();
   }, [isAdmin, loadCloudCounts]);
 
-  // Cheap O(families). Safe to keep warm for the banner/Issues count.
-  const duplicateGroups = useMemo(
-    () => (treeData ? findDuplicateFamilyGroups(treeData) : []),
-    [treeData]
-  );
-
-  // Heavy scan — only when Issues is open (was freezing People tab on large trees).
-  const localInversions = useMemo(
-    () => (tab === 'issues' && treeData ? findGenerationInversions(treeData) : []),
-    [tab, treeData]
-  );
+  const [duplicateGroups, setDuplicateGroups] = useState<GedcomFamily[][]>([]);
+  const [localInversions, setLocalInversions] = useState<
+    ReturnType<typeof findGenerationInversions>
+  >([]);
+  const [scanningIssues, setScanningIssues] = useState(false);
+  const [familyHits, setFamilyHits] = useState<GedcomFamily[]>([]);
+  const [familySearching, setFamilySearching] = useState(false);
 
   const loadCloudInversions = useCallback(async () => {
     setLoadingInversions(true);
     const result = await adminAuditGenerationInversions();
     setLoadingInversions(false);
     if (!result.success) {
-      // Local scan still works if v13d is not applied yet.
       console.warn('[AdminData] generation inversions RPC:', result.error);
       setCloudInversions([]);
       return;
@@ -196,19 +191,63 @@ export default function AdminDataScreen() {
     setCloudInversions(result.rows);
   }, []);
 
+  // Issues: never scan on the tap frame — defer so the tab can paint.
   useEffect(() => {
-    if (isAdmin && tab === 'issues') void loadCloudInversions();
-  }, [isAdmin, tab, loadCloudInversions]);
+    if (!isAdmin || tab !== 'issues' || !treeData) {
+      if (tab !== 'issues') {
+        setLocalInversions([]);
+        setDuplicateGroups([]);
+        setScanningIssues(false);
+      }
+      return;
+    }
+    let cancelled = false;
+    setScanningIssues(true);
+    setLocalInversions([]);
+    setDuplicateGroups([]);
+    // Two frames: paint the Issues tab first, then run the (now O(n)) scan.
+    const timer = setTimeout(() => {
+      requestAnimationFrame(() => {
+        try {
+          const dups = findDuplicateFamilyGroups(treeData);
+          if (cancelled) return;
+          setDuplicateGroups(dups);
+          const inv = findGenerationInversions(treeData).slice(0, 100);
+          if (!cancelled) setLocalInversions(inv);
+        } catch (e) {
+          console.warn('[AdminData] issues scan failed', e);
+        } finally {
+          if (!cancelled) setScanningIssues(false);
+        }
+      });
+    }, 16);
+    void loadCloudInversions();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isAdmin, tab, treeData, loadCloudInversions]);
 
-  const familyHits = useMemo(() => {
-    if (!treeData) return [] as GedcomFamily[];
+  // Families: require a query — never materialize the whole family map.
+  useEffect(() => {
+    if (tab !== 'families' || !treeData) {
+      if (tab !== 'families') setFamilyHits([]);
+      return;
+    }
     const q = familyQuery.trim();
-    const all = Array.from(treeData.families.values());
-    if (!q) return all.slice(0, 40);
-    return all
-      .filter((family) => {
-        const husband = family.husbandId ? getPerson(family.husbandId) : null;
-        const wife = family.wifeId ? getPerson(family.wifeId) : null;
+    if (q.length < 2) {
+      setFamilyHits([]);
+      setFamilySearching(false);
+      return;
+    }
+    let cancelled = false;
+    setFamilySearching(true);
+    const timer = setTimeout(() => {
+      const hits: GedcomFamily[] = [];
+      for (const family of treeData.families.values()) {
+        if (hits.length >= 40) break;
+        const husband = family.husbandId ? treeData.individuals.get(family.husbandId) : null;
+        const wife = family.wifeId ? treeData.individuals.get(family.wifeId) : null;
         const hay = [
           family.id,
           husband?.name,
@@ -217,14 +256,22 @@ export default function AdminDataScreen() {
           wife?.name,
           wife?.givenName,
           wife?.surname,
-          ...(family.childrenIds ?? []).map((id) => getPerson(id)?.name),
         ]
           .filter(Boolean)
           .join(' ');
-        return tokensMatchHaystack(q, hay);
-      })
-      .slice(0, 60);
-  }, [treeData, familyQuery, getPerson]);
+        // Skip children names on the hot path — parents/id is enough and far cheaper.
+        if (tokensMatchHaystack(q, hay)) hits.push(family);
+      }
+      if (!cancelled) {
+        setFamilyHits(hits);
+        setFamilySearching(false);
+      }
+    }, 180);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [tab, familyQuery, treeData]);
 
   const handleSearch = useCallback(async (rawQuery?: string) => {
     const q = (rawQuery ?? query).trim();
@@ -252,23 +299,33 @@ export default function AdminDataScreen() {
       }
     }
 
-    // Self / claim boost — match profile name, tree name for claim, id, or "me".
+    // Self / claim boost — nickname + legal name often differ (Jack vs John).
     const selfBoost: AdminIndividualRow[] = [];
     const qLower = q.toLowerCase();
     const queryTokens = qLower.split(/\s+/).filter(Boolean);
     const profileName = (profileRow?.full_name ?? '').toLowerCase();
     const profileTokens = profileName.split(/\s+/).filter((t) => t.length >= 2);
-    const claimName = claimedPerson
-      ? [claimedPerson.givenName, claimedPerson.surname, claimedPerson.name]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase()
-      : '';
+    const claimGiven = (claimedPerson?.givenName ?? '').toLowerCase();
+    const claimSurname = (claimedPerson?.surname ?? '').toLowerCase();
+    const claimName = [claimGiven, claimSurname, claimedPerson?.name]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
     const claimTokens = claimName
-      .replace(/[^\p{L}\p{N}\s'-]/gu, ' ')
+      .replace(/[^a-z0-9\s'-]/g, ' ')
       .split(/\s+/)
       .filter((t) => t.length >= 2);
     const namePool = Array.from(new Set([...profileTokens, ...claimTokens]));
+    const tokenSoftMatch = (a: string, b: string) =>
+      a === b ||
+      a.startsWith(b) ||
+      b.startsWith(a) ||
+      (a.length >= 3 && b.includes(a)) ||
+      (b.length >= 3 && a.includes(b));
+    const anyTokenHitsPool = queryTokens.some((qt) => namePool.some((pt) => tokenSoftMatch(qt, pt)));
+    const surnameHit =
+      !!claimSurname &&
+      queryTokens.some((qt) => tokenSoftMatch(qt, claimSurname.split(/\s+/).pop() || claimSurname));
     const looksLikeSelf =
       qLower === 'me' ||
       qLower === 'myself' ||
@@ -279,47 +336,89 @@ export default function AdminDataScreen() {
         )) ||
       (profileName.length > 0 && (profileName.includes(qLower) || qLower.includes(profileName))) ||
       (claimName.length > 0 && (claimName.includes(qLower) || qLower.includes(claimName))) ||
-      (namePool.length > 0 &&
-        queryTokens.every((qt) =>
-          namePool.some((pt) => pt.startsWith(qt) || qt.startsWith(pt) || pt.includes(qt) || qt.includes(pt))
-        ));
+      surnameHit ||
+      anyTokenHitsPool;
     if (looksLikeSelf && claimedRow) {
       selfBoost.push(claimedRow);
     }
 
-    const localRows = treeData
-      ? searchIndividuals(q, treeData).map(personToAdminRow)
-      : [];
-
-    // If the only thing you typed is a token of your claim's name, force-include claim.
-    if (
-      claimedRow &&
-      selfBoost.length === 0 &&
-      namePool.some((pt) => queryTokens.some((qt) => pt.startsWith(qt) || qt.startsWith(pt)))
-    ) {
-      selfBoost.push(claimedRow);
+    let localRows: AdminIndividualRow[] = [];
+    try {
+      if (treeData) {
+        localRows = searchIndividuals(q, treeData).map(personToAdminRow);
+        // Nickname + surname often fails AND-match; fall back to surname-only.
+        if (localRows.length === 0 && queryTokens.length >= 2) {
+          const last = queryTokens[queryTokens.length - 1];
+          localRows = searchIndividuals(last, treeData).map(personToAdminRow);
+        }
+        if (localRows.length === 0 && queryTokens.length >= 1) {
+          for (const tok of queryTokens) {
+            if (tok.length < 3) continue;
+            localRows = mergeAdminRows(
+              localRows,
+              searchIndividuals(tok, treeData).map(personToAdminRow)
+            );
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[AdminData] local search failed', e);
     }
 
     const immediate = mergeAdminRows(selfBoost, mergeAdminRows(idHits, localRows));
-    // Show local/id hits immediately so typing feels instant and cloud can't blank the UI.
     setResults(immediate.slice(0, 60));
     if (immediate.length > 0) {
       setSearchMeta(`${immediate.length} local`);
     }
 
-    const { rows: cloudRows, error } = await adminSearchIndividuals(q, 50);
-    if (gen !== searchGenRef.current) return; // stale response
+    let cloudRows: AdminIndividualRow[] = [];
+    let error: string | undefined;
+    try {
+      const cloud = await adminSearchIndividuals(q, 50);
+      cloudRows = cloud.rows;
+      error = cloud.error;
+      // Surname-only cloud fallback when full query misses (nickname vs legal given).
+      if (cloudRows.length === 0 && !error && queryTokens.length >= 2) {
+        const last = await adminSearchIndividuals(queryTokens[queryTokens.length - 1], 50);
+        if (!last.error) cloudRows = last.rows;
+      }
+      // Claim legal name / id when nickname search still misses.
+      if (cloudRows.length === 0 && !error && claimedPerson) {
+        const legal = [claimedPerson.givenName, claimedPerson.surname].filter(Boolean).join(' ');
+        if (legal && legal.toLowerCase() !== qLower) {
+          const byLegal = await adminSearchIndividuals(legal, 20);
+          if (!byLegal.error) cloudRows = byLegal.rows;
+        }
+      }
+      if (cloudRows.length === 0 && !error && claimedCanonicalId) {
+        const byId = await adminSearchIndividuals(claimedCanonicalId, 5);
+        if (!byId.error) cloudRows = byId.rows;
+      }
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Cloud search failed';
+    }
+    if (gen !== searchGenRef.current) return;
     setSearching(false);
 
-    if (error && immediate.length === 0) {
+    if (error && immediate.length === 0 && cloudRows.length === 0) {
       setSearchMeta(`Cloud error: ${error}`);
       Alert.alert('Search Error', error);
       return;
     }
 
-    // Prefer cloud field data when both match; never drop local/id/self hits.
     const merged = mergeAdminRows(cloudRows, immediate).slice(0, 60);
-    setResults(merged);
+    // Pin claim first whenever we have it and the query looked like self / found them.
+    if (claimedCanonicalId && claimedRow) {
+      const inMerged = merged.some((r) => r.gedcom_id === claimedCanonicalId);
+      if (inMerged || looksLikeSelf || selfBoost.length > 0) {
+        const rest = merged.filter((r) => r.gedcom_id !== claimedCanonicalId);
+        setResults([claimedRow, ...rest].slice(0, 60));
+      } else {
+        setResults(merged);
+      }
+    } else {
+      setResults(merged);
+    }
     setSearchMeta(
       [
         immediate.length ? `${immediate.length} local` : null,
@@ -629,10 +728,13 @@ export default function AdminDataScreen() {
             Cloud: {cloudCounts.individuals.toLocaleString()} · {cloudCounts.families.toLocaleString()}
           </Text>
         )}
-        {duplicateGroups.length > 0 ? (
+        {tab === 'issues' && scanningIssues ? (
+          <Text style={styles.syncTextSecondary}>Scanning issues…</Text>
+        ) : null}
+        {tab === 'issues' && !scanningIssues && duplicateGroups.length > 0 ? (
           <Text style={styles.issueBannerText}>
             {duplicateGroups.length} parallel family group{duplicateGroups.length === 1 ? '' : 's'}
-            {tab === 'issues' && localInversions.length
+            {localInversions.length
               ? ` · ${localInversions.length} generation inversion${localInversions.length === 1 ? '' : 's'}`
               : ''}
           </Text>
@@ -647,16 +749,13 @@ export default function AdminDataScreen() {
         {([
           { key: 'people' as const, label: 'People', icon: Search },
           { key: 'families' as const, label: 'Families', icon: Users },
-          {
-            key: 'issues' as const,
-            label: `Issues${duplicateGroups.length ? ` (${duplicateGroups.length}+)` : ''}`,
-            icon: AlertTriangle,
-          },
+          { key: 'issues' as const, label: 'Issues', icon: AlertTriangle },
         ]).map(({ key, label, icon: Icon }) => (
           <TouchableOpacity
             key={key}
             style={[styles.tab, tab === key && styles.tabActive]}
             onPress={() => setTab(key)}
+            activeOpacity={0.7}
           >
             <Icon size={14} color={tab === key ? Colors.white : Colors.textSecondary} />
             <Text style={[styles.tabText, tab === key && styles.tabTextActive]}>{label}</Text>
@@ -814,12 +913,20 @@ export default function AdminDataScreen() {
               <Search size={18} color={Colors.textSecondary} />
               <TextInput
                 style={styles.searchInput}
-                placeholder="Any name order — parent, child, or ID…"
+                placeholder="Type 2+ letters — parent name or F-id…"
                 placeholderTextColor={Colors.textLight}
                 value={familyQuery}
                 onChangeText={setFamilyQuery}
+                autoCorrect={false}
+                autoCapitalize="none"
               />
+              {familySearching ? <ActivityIndicator size="small" color={Colors.accent} /> : null}
             </View>
+            {familyQuery.trim().length < 2 ? (
+              <Text style={styles.hint}>
+                Family list is search-only (keeps huge trees responsive). Type a parent name or family id.
+              </Text>
+            ) : null}
 
             <View style={styles.mergeSection}>
               <Text style={styles.mergeTitle}>Merge Families</Text>
@@ -851,7 +958,9 @@ export default function AdminDataScreen() {
             </View>
 
             {familyHits.map((family) => renderFamilyCard(family))}
-            {familyHits.length === 0 ? <Text style={styles.hint}>No families matched.</Text> : null}
+            {familyQuery.trim().length >= 2 && !familySearching && familyHits.length === 0 ? (
+              <Text style={styles.hint}>No families matched.</Text>
+            ) : null}
           </>
         ) : null}
 
@@ -875,13 +984,26 @@ export default function AdminDataScreen() {
               </TouchableOpacity>
             </View>
 
-            {localInversions.length === 0 && cloudInversions.length === 0 ? (
+            {scanningIssues ? (
+              <View style={{ paddingVertical: 24, alignItems: 'center', gap: 8 }}>
+                <ActivityIndicator color={Colors.accent} />
+                <Text style={styles.hint}>Scanning local tree for link issues…</Text>
+              </View>
+            ) : null}
+
+            {!scanningIssues && localInversions.length === 0 && cloudInversions.length === 0 ? (
               <Text style={styles.hint}>No generation inversions detected locally.</Text>
-            ) : (
+            ) : null}
+            {!scanningIssues && (localInversions.length > 0 || cloudInversions.length > 0) ? (
               <>
                 {localInversions.map((row) => (
                   <View key={`local-${row.personId}-${row.familyId}-${row.reason}`} style={styles.issueGroup}>
                     <Text style={styles.mergeTitle}>{row.personName}</Text>
+                    <Text style={styles.issueRole}>
+                      {row.reason === 'spouse_on_own_child_family'
+                        ? `Wrong role: SPOUSE (${row.spouseRole}) on parent family — should be CHILD`
+                        : `Wrong role: siblings listed as CHILD of this person's marriage`}
+                    </Text>
                     <Text style={styles.familyMeta}>
                       {row.personId} · {row.familyId} · {row.spouseRole}
                     </Text>
@@ -893,7 +1015,7 @@ export default function AdminDataScreen() {
                         setTab('people');
                       }}
                     >
-                      <Text style={styles.smallBtnText}>Open link surgery</Text>
+                      <Text style={styles.smallBtnText}>Fix roles in link surgery</Text>
                     </TouchableOpacity>
                   </View>
                 ))}
@@ -906,6 +1028,11 @@ export default function AdminDataScreen() {
                     style={styles.issueGroup}
                   >
                     <Text style={styles.mergeTitle}>{row.person_name || row.person_gedcom_id}</Text>
+                    <Text style={styles.issueRole}>
+                      {String(row.reason).includes('spouse')
+                        ? `Wrong role: SPOUSE (${row.spouse_role}) — check parent vs spouse`
+                        : `Wrong role involving CHILD links`}
+                    </Text>
                     <Text style={styles.familyMeta}>
                       {row.person_gedcom_id} · {row.family_gedcom_id} · {row.spouse_role}
                     </Text>
@@ -917,12 +1044,12 @@ export default function AdminDataScreen() {
                         setTab('people');
                       }}
                     >
-                      <Text style={styles.smallBtnText}>Open link surgery</Text>
+                      <Text style={styles.smallBtnText}>Fix roles in link surgery</Text>
                     </TouchableOpacity>
                   </View>
                 ))}
               </>
-            )}
+            ) : null}
 
             <View style={styles.mergeSection}>
               <Text style={styles.mergeTitle}>Parallel Families</Text>
@@ -944,10 +1071,11 @@ export default function AdminDataScreen() {
               </TouchableOpacity>
             </View>
 
-            {duplicateGroups.length === 0 ? (
+            {!scanningIssues && duplicateGroups.length === 0 ? (
               <Text style={styles.hint}>No parallel families detected in the local tree.</Text>
-            ) : (
-              duplicateGroups.map((group) => {
+            ) : null}
+            {!scanningIssues
+              ? duplicateGroups.map((group) => {
                 const sample = group[0];
                 const husband = sample.husbandId ? getPerson(sample.husbandId) : null;
                 const wife = sample.wifeId ? getPerson(sample.wifeId) : null;
@@ -961,7 +1089,7 @@ export default function AdminDataScreen() {
                   </View>
                 );
               })
-            )}
+            : null}
           </>
         ) : null}
       </ScrollView>
@@ -1011,6 +1139,12 @@ function createStyles(Colors: ColorPalette) {
   syncText: { fontSize: 13, fontWeight: '600' as const, color: Colors.text },
   syncTextSecondary: { fontSize: 12, color: Colors.textSecondary },
   issueBannerText: { fontSize: 12, color: Colors.danger, fontWeight: '600' as const, marginTop: 2 },
+  issueRole: {
+    fontSize: 13,
+    fontWeight: '700' as const,
+    color: Colors.danger,
+    marginBottom: 4,
+  },
   syncRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 },
   syncRefresh: { fontSize: 12, color: Colors.accent, fontWeight: '600' as const },
   tabs: { flexDirection: 'row', gap: 8, paddingHorizontal: 16, marginBottom: 8 },

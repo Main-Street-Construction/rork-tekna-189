@@ -3,6 +3,22 @@ export function stripGedcomWrappers(id: string): string {
   return id.trim().replace(/^@/, '').replace(/@$/, '');
 }
 
+export function sameGedcomId(
+  a: string | null | undefined,
+  b: string | null | undefined
+): boolean {
+  if (!a || !b) return false;
+  return stripGedcomWrappers(a).toUpperCase() === stripGedcomWrappers(b).toUpperCase();
+}
+
+export function idInList(
+  list: readonly string[] | null | undefined,
+  target: string | null | undefined
+): boolean {
+  if (!list || !target) return false;
+  return list.some((id) => sameGedcomId(id, target));
+}
+
 export function gedcomIdVariants(raw: string): string[] {
   const stripped = stripGedcomWrappers(raw);
   if (!stripped) return [];

@@ -17,8 +17,10 @@ import { useFamilyTree } from '@/contexts/FamilyTreeContext';
 import { displayName } from '@/utils/family-admin';
 import {
   buildPersonLinkSurgeryView,
+  planOneClickLinkFix,
   smellLabel,
   type LinkSmell,
+  type OneClickFixPlan,
 } from '@/utils/link-surgery';
 import { searchIndividuals } from '@/utils/gedcom-parser';
 import { lookupFamily, lookupIndividual } from '@/utils/gedcom-id';
@@ -75,16 +77,17 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
 
   const confirmUnlinkChild = (childId: string, familyId: string) => {
     const child = getPerson(childId);
+    const name = displayName(child, childId);
     Alert.alert(
-      'Unlink Child',
-      `Remove ${displayName(child, childId)} from family ${familyId}?`,
+      'Unlink — Child',
+      `Role: CHILD\n\nRemove ${name} as a child of family ${familyId}?\n\nThey will no longer appear under that couple’s children.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Unlink',
+          text: 'Unlink child',
           style: 'destructive',
           onPress: () => {
-            void run('Child unlinked', async () => {
+            void run(`Unlinked ${name} as CHILD`, async () => {
               const local = await removeChildFromFamily(childId, familyId);
               if (!local.success) return local;
               const cloud = await adminUnlinkChild(childId, familyId);
@@ -100,16 +103,17 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
   };
 
   const confirmKeepOnly = (familyId: string) => {
+    const name = displayName(view?.person, personId);
     Alert.alert(
-      'Keep Only This Parent Family',
-      `Drop every other parent-family link for ${displayName(view?.person, personId)} and keep only ${familyId}?`,
+      'Keep only — Child of parents',
+      `Role: CHILD (of parents)\n\nKeep ${name} as a child of family ${familyId} only.\n\nAll other parent-family links for this person will be dropped.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Keep Only',
+          text: 'Keep as child here',
           style: 'destructive',
           onPress: () => {
-            void run('Kept only this parent family', async () => {
+            void run(`Kept ${name} as CHILD of ${familyId} only`, async () => {
               const cloud = await adminKeepOnlyChildFamily(personId, familyId);
               if (!cloud.success) return { success: false, error: cloud.error };
               // Local tree may still show other child links until cloud sync lands.
@@ -123,16 +127,17 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
   };
 
   const confirmClearSpouse = (familyId: string, role: 'husband' | 'wife') => {
+    const name = displayName(view?.person, personId);
     Alert.alert(
-      'Remove Spouse Link',
-      `Clear ${displayName(view?.person, personId)} as ${role} of ${familyId}?\n\nChildren stay on the family. This fixes siblings wrongly appearing as children when someone was attached as a spouse on their parents' family.`,
+      'Remove — Spouse',
+      `Role: SPOUSE (${role})\n\nClear ${name} as ${role}/spouse on family ${familyId}.\n\nChildren stay on the family. Use this when someone was wrongly attached as a spouse on their parents’ family (siblings show up as children).`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Clear Spouse',
+          text: 'Remove spouse link',
           style: 'destructive',
           onPress: () => {
-            void run('Spouse link cleared', async () => {
+            void run(`Removed ${name} as SPOUSE (${role})`, async () => {
               const local = await clearPersonAsSpouseFromFamily(personId, familyId);
               if (!local.success) return local;
               const cloud = await adminClearFamilySpouse(familyId, role);
@@ -202,18 +207,21 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
       return;
     }
     const { childId, fromFamilyId } = moveModal;
+    const name = displayName(getPerson(childId), childId);
     Alert.alert(
-      'Move Child',
-      `Move ${displayName(getPerson(childId), childId)} from ${fromFamilyId} → ${resolved}?`,
+      'Move — Child',
+      `Role: CHILD\n\nSet ${name} as a child of family ${resolved} (moving from ${fromFamilyId}).\n\nThey will be a CHILD of the parents on that family — not a spouse.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Move',
+          text: 'Set as child',
           style: 'destructive',
           onPress: () => {
             setMoveModal(null);
             setMoveTarget('');
-            void run('Child moved', async () => editParentFamily(childId, resolved));
+            void run(`Set ${name} as CHILD of ${resolved}`, async () =>
+              editParentFamily(childId, resolved)
+            );
           },
         },
       ]
@@ -232,62 +240,126 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
       return;
     }
     const familyId = linkModal.familyId;
+    const name = displayName(getPerson(childId), childId);
     Alert.alert(
-      'Link Child',
-      `Add ${displayName(getPerson(childId), childId)} as a child of family ${familyId}?`,
+      'Link — Child',
+      `Role: CHILD\n\nSet ${name} as a child of family ${familyId}.\n\nThey will appear under that couple’s children — not as a spouse or parent.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Link',
+          text: 'Set as child',
           onPress: () => {
             setLinkModal(null);
             setLinkChildId('');
-            void run('Child linked', async () => linkChildToFamily(childId, familyId));
+            void run(`Set ${name} as CHILD of ${familyId}`, async () =>
+              linkChildToFamily(childId, familyId)
+            );
           },
         },
       ]
     );
   };
 
-  const fixSpouseOnParentSmells = () => {
-    if (!view) return;
-    const bad = view.spouseFamilies.filter((sf) => sf.smells.includes('spouse_on_parent_family'));
-    if (bad.length === 0) {
-      Alert.alert('Clean', 'No spouse-on-parent-family smells on this person.');
+  const applyOneClickPlan = useCallback(
+    async (plan: OneClickFixPlan) => {
+      const errors: string[] = [];
+      let done = 0;
+      for (const action of plan.actions) {
+        try {
+          if (action.type === 'clear_spouse') {
+            const local = await clearPersonAsSpouseFromFamily(action.personId, action.familyId);
+            if (!local.success) {
+              errors.push(`${action.label}: ${local.error ?? 'local failed'}`);
+              continue;
+            }
+            const role = local.clearedRole ?? action.role;
+            if (role) {
+              const cloud = await adminClearFamilySpouse(action.familyId, role);
+              if (!cloud.success) {
+                errors.push(`${action.label}: cloud ${cloud.error ?? 'failed'}`);
+                continue;
+              }
+            }
+            done += 1;
+          } else if (action.type === 'unlink_child') {
+            const local = await removeChildFromFamily(action.childId, action.familyId);
+            if (!local.success) {
+              errors.push(`${action.label}: ${local.error ?? 'local failed'}`);
+              continue;
+            }
+            const cloud = await adminUnlinkChild(action.childId, action.familyId);
+            if (!cloud.success) {
+              errors.push(`${action.label}: cloud ${cloud.error ?? 'failed'}`);
+              continue;
+            }
+            done += 1;
+          }
+        } catch (e) {
+          errors.push(
+            `${action.label}: ${e instanceof Error ? e.message : 'unexpected error'}`
+          );
+        }
+      }
+      await refreshFromCloud();
+      if (errors.length === 0) {
+        return {
+          success: true as const,
+          message: `Applied ${done}/${plan.actions.length} fix step(s) for ${plan.personName}.`,
+        };
+      }
+      if (done === 0) {
+        return {
+          success: false as const,
+          error: errors.slice(0, 3).join('\n'),
+        };
+      }
+      return {
+        success: true as const,
+        message: `Applied ${done}/${plan.actions.length}. Some steps failed:\n${errors.slice(0, 3).join('\n')}`,
+      };
+    },
+    [clearPersonAsSpouseFromFamily, removeChildFromFamily, refreshFromCloud]
+  );
+
+  const runOneClickFix = useCallback(() => {
+    if (!treeData) {
+      Alert.alert('No tree', 'Sync from cloud first, then retry one-click fix.');
+      return;
+    }
+    const plan = planOneClickLinkFix(personId, treeData);
+    if (!plan || plan.actions.length === 0) {
+      Alert.alert('Clean', plan?.summaryLines.join('\n') ?? 'Nothing to fix.');
       return;
     }
     Alert.alert(
-      'Fix spouse-on-parent links',
-      `Clear this person as spouse on ${bad.length} parent-family link(s)? Children stay attached.`,
+      'One-click fix',
+      plan.summaryLines.join('\n'),
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Fix all',
+          text: `Apply ${plan.actions.length} fix${plan.actions.length === 1 ? '' : 'es'}`,
           style: 'destructive',
           onPress: () => {
-            void run(`Cleared ${bad.length} bad spouse link(s)`, async () => {
-              for (const sf of bad) {
-                const role: 'husband' | 'wife' | null =
-                  sf.family.husbandId === personId
-                    ? 'husband'
-                    : sf.family.wifeId === personId
-                      ? 'wife'
-                      : null;
-                if (!role) continue;
-                const local = await clearPersonAsSpouseFromFamily(personId, sf.family.id);
-                if (!local.success) return local;
-                const cloud = await adminClearFamilySpouse(sf.family.id, role);
-                if (!cloud.success) {
-                  return { success: false, error: cloud.error ?? 'Cloud clear spouse failed' };
-                }
+            void (async () => {
+              setBusy(true);
+              const result = await applyOneClickPlan(plan);
+              setBusy(false);
+              if (!result.success) {
+                Alert.alert('Fix failed', result.error ?? 'Unknown error');
+                return;
               }
-              return { success: true };
-            });
+              Alert.alert('Done', result.message);
+            })();
           },
         },
       ]
     );
-  };
+  }, [treeData, personId, applyOneClickPlan]);
+
+  const oneClickPlan = useMemo(() => {
+    if (!treeData) return null;
+    return planOneClickLinkFix(personId, treeData);
+  }, [treeData, personId]);
 
   if (!view) {
     return (
@@ -322,34 +394,49 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
       <Text style={styles.id}>{view.person.id}</Text>
       {busy ? <ActivityIndicator style={{ marginTop: 8 }} color={Colors.accent} /> : null}
       {renderSmellChips(view.smells)}
-      {view.smells.includes('spouse_on_parent_family') ||
-      view.spouseFamilies.some((sf) => sf.smells.includes('spouse_on_parent_family')) ? (
+      {oneClickPlan && oneClickPlan.actions.length > 0 ? (
         <TouchableOpacity
-          style={[styles.dangerBtn, { alignSelf: 'flex-start', marginTop: 8 }]}
+          style={[styles.dangerBtn, styles.oneClickBtn]}
           disabled={busy}
-          onPress={fixSpouseOnParentSmells}
+          onPress={runOneClickFix}
         >
-          <Text style={styles.dangerBtnText}>One-tap: clear spouse-on-parent smells</Text>
+          <Text style={styles.dangerBtnText}>
+            One-click fix ({oneClickPlan.actions.length})
+          </Text>
+          <Text style={styles.oneClickSub}>
+            {oneClickPlan.actions
+              .map((a) =>
+                a.type === 'clear_spouse' ? 'remove wrong SPOUSE' : 'unlink sibling as CHILD'
+              )
+              .filter((v, i, arr) => arr.indexOf(v) === i)
+              .join(' · ')}
+          </Text>
         </TouchableOpacity>
       ) : null}
 
-      <Text style={styles.section}>Parents</Text>
+      <Text style={styles.section}>Their parents (this person is CHILD)</Text>
       {view.parents.length === 0 ? (
         <Text style={styles.hint}>No parents resolved.</Text>
       ) : (
         view.parents.map((p) => (
           <TouchableOpacity key={p.id} onPress={() => onOpenPerson(p.id)}>
-            <Text style={styles.line}>{displayName(p)} · {p.id}</Text>
+            <Text style={styles.line}>
+              <Text style={styles.roleInline}>PARENT · </Text>
+              {displayName(p)} · {p.id}
+            </Text>
           </TouchableOpacity>
         ))
       )}
 
-      <Text style={styles.section}>Parent families (as child)</Text>
+      <Text style={styles.section}>As CHILD of parent families</Text>
       {view.parentFamilies.length === 0 ? (
         <Text style={styles.hint}>Not linked as a child in any family.</Text>
       ) : (
         view.parentFamilies.map(({ family, parents, isPrimary }) => (
           <View key={family.id} style={styles.block}>
+            <View style={styles.roleBadge}>
+              <Text style={styles.roleBadgeText}>CHILD</Text>
+            </View>
             <Text style={styles.line}>
               {family.id}
               {isPrimary ? ' · primary' : ''}
@@ -363,7 +450,7 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
                 disabled={busy}
                 onPress={() => confirmUnlinkChild(personId, family.id)}
               >
-                <Text style={styles.dangerBtnText}>Unlink me</Text>
+                <Text style={styles.dangerBtnText}>Unlink as child</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={styles.btn}
@@ -373,7 +460,7 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
                   setMoveTarget('');
                 }}
               >
-                <Text style={styles.btnText}>Move me…</Text>
+                <Text style={styles.btnText}>Move as child…</Text>
               </TouchableOpacity>
               {view.parentFamilies.length > 1 ? (
                 <TouchableOpacity
@@ -381,7 +468,7 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
                   disabled={busy}
                   onPress={() => confirmKeepOnly(family.id)}
                 >
-                  <Text style={styles.btnText}>Keep only</Text>
+                  <Text style={styles.btnText}>Keep as child here</Text>
                 </TouchableOpacity>
               ) : null}
             </View>
@@ -389,7 +476,7 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
         ))
       )}
 
-      <Text style={styles.section}>Siblings</Text>
+      <Text style={styles.section}>Siblings (same parents)</Text>
       {view.siblings.length === 0 ? (
         <Text style={styles.hint}>No siblings found.</Text>
       ) : (
@@ -400,7 +487,7 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
         ))
       )}
 
-      <Text style={styles.section}>Spouses / marriage families</Text>
+      <Text style={styles.section}>As SPOUSE / marriage families</Text>
       {view.spouseFamilies.length === 0 ? (
         <Text style={styles.hint}>No spouse families.</Text>
       ) : (
@@ -409,31 +496,36 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
             family.husbandId === personId ? 'husband' : family.wifeId === personId ? 'wife' : null;
           return (
             <View key={family.id} style={styles.block}>
-              <Text style={styles.line}>
-                Family {family.id}
-                {role ? ` · as ${role}` : ''}
-              </Text>
+              <View style={[styles.roleBadge, styles.roleBadgeSpouse]}>
+                <Text style={styles.roleBadgeText}>
+                  SPOUSE{role ? ` · ${role.toUpperCase()}` : ''}
+                </Text>
+              </View>
+              <Text style={styles.line}>Family {family.id}</Text>
               <Text style={styles.meta}>
-                Spouse: {displayName(spouse, '—')}
+                Other spouse: {displayName(spouse, '—')}
                 {spouse ? ` · ${spouse.id}` : ''}
               </Text>
               {renderSmellChips(smells)}
               <Text style={styles.meta}>
-                Children ({children.length}):{' '}
+                Children of this marriage ({children.length}):{' '}
                 {children.length ? children.map((c) => displayName(c)).join(', ') : 'none'}
               </Text>
               <View style={styles.childList}>
                 {children.map((c) => (
                   <View key={c.id} style={styles.childRow}>
                     <TouchableOpacity style={{ flex: 1 }} onPress={() => onOpenPerson(c.id)}>
-                      <Text style={styles.line}>{displayName(c)} · {c.id}</Text>
+                      <Text style={styles.line}>
+                        <Text style={styles.roleInline}>CHILD · </Text>
+                        {displayName(c)} · {c.id}
+                      </Text>
                     </TouchableOpacity>
                     <TouchableOpacity
                       style={styles.dangerBtn}
                       disabled={busy}
                       onPress={() => confirmUnlinkChild(c.id, family.id)}
                     >
-                      <Text style={styles.dangerBtnText}>Unlink</Text>
+                      <Text style={styles.dangerBtnText}>Unlink child</Text>
                     </TouchableOpacity>
                     <TouchableOpacity
                       style={styles.btn}
@@ -443,7 +535,7 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
                         setMoveTarget('');
                       }}
                     >
-                      <Text style={styles.btnText}>Move</Text>
+                      <Text style={styles.btnText}>Move child</Text>
                     </TouchableOpacity>
                   </View>
                 ))}
@@ -455,7 +547,7 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
                     disabled={busy}
                     onPress={() => confirmClearSpouse(family.id, role)}
                   >
-                    <Text style={styles.dangerBtnText}>Clear my spouse link</Text>
+                    <Text style={styles.dangerBtnText}>Remove as spouse</Text>
                   </TouchableOpacity>
                 ) : null}
                 <TouchableOpacity
@@ -466,7 +558,7 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
                     setLinkChildId('');
                   }}
                 >
-                  <Text style={styles.btnText}>Link child…</Text>
+                  <Text style={styles.btnText}>Add as child…</Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -477,10 +569,13 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
       <Modal visible={!!moveModal} animationType="slide" presentationStyle="pageSheet">
         <KeyboardAvoidingView style={styles.modal} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <ScrollView keyboardShouldPersistTaps="handled">
-            <Text style={styles.modalTitle}>Move child to family</Text>
+            <View style={[styles.roleBadge, { alignSelf: 'flex-start', marginBottom: 8 }]}>
+              <Text style={styles.roleBadgeText}>SETTING AS CHILD</Text>
+            </View>
+            <Text style={styles.modalTitle}>Move — set as child of another family</Text>
             <Text style={styles.hint}>
-              Moving {displayName(getPerson(moveModal?.childId ?? ''), moveModal?.childId ?? '')} from{' '}
-              {moveModal?.fromFamilyId}
+              {displayName(getPerson(moveModal?.childId ?? ''), moveModal?.childId ?? '')} will be a
+              CHILD of the family you pick (not a spouse). From {moveModal?.fromFamilyId}.
             </Text>
             <Text style={styles.fieldLabel}>Family ID or parent name</Text>
             <TextInput
@@ -510,7 +605,7 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
                 <Text style={styles.modalCancelText}>Cancel</Text>
               </TouchableOpacity>
               <TouchableOpacity style={styles.modalSave} onPress={() => submitMove()}>
-                <Text style={styles.modalSaveText}>Move</Text>
+                <Text style={styles.modalSaveText}>Set as child</Text>
               </TouchableOpacity>
             </View>
           </ScrollView>
@@ -520,7 +615,13 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
       <Modal visible={!!linkModal} animationType="slide" presentationStyle="pageSheet">
         <KeyboardAvoidingView style={styles.modal} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <ScrollView keyboardShouldPersistTaps="handled">
-            <Text style={styles.modalTitle}>Link child into {linkModal?.familyId}</Text>
+            <View style={[styles.roleBadge, { alignSelf: 'flex-start', marginBottom: 8 }]}>
+              <Text style={styles.roleBadgeText}>SETTING AS CHILD</Text>
+            </View>
+            <Text style={styles.modalTitle}>Add person as CHILD of {linkModal?.familyId}</Text>
+            <Text style={styles.hint}>
+              They will be linked as a child of this marriage — not as a spouse or parent.
+            </Text>
             <Text style={styles.fieldLabel}>Name or GEDCOM ID</Text>
             <TextInput
               style={styles.input}
@@ -549,7 +650,7 @@ export default function PersonLinkSurgeryPanel({ personId, onClose, onOpenPerson
                 <Text style={styles.modalCancelText}>Cancel</Text>
               </TouchableOpacity>
               <TouchableOpacity style={styles.modalSave} onPress={() => submitLinkChild()}>
-                <Text style={styles.modalSaveText}>Link</Text>
+                <Text style={styles.modalSaveText}>Set as child</Text>
               </TouchableOpacity>
             </View>
           </ScrollView>
@@ -573,6 +674,42 @@ function createStyles(Colors: ColorPalette) {
     title: { fontSize: 16, fontWeight: '700', color: Colors.text, flex: 1, marginRight: 8 },
     id: { fontSize: 11, color: Colors.textLight, marginTop: 2 },
     link: { color: Colors.accent, fontWeight: '600', fontSize: 13, marginTop: 6 },
+    roleBadge: {
+      alignSelf: 'flex-start',
+      backgroundColor: 'rgba(200, 149, 108, 0.18)',
+      borderRadius: 6,
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      marginBottom: 6,
+    },
+    roleBadgeSpouse: {
+      backgroundColor: 'rgba(120, 140, 200, 0.22)',
+    },
+    roleBadgeText: {
+      fontSize: 11,
+      fontWeight: '800' as const,
+      color: Colors.text,
+      letterSpacing: 0.4,
+    },
+    roleInline: {
+      fontSize: 11,
+      fontWeight: '800' as const,
+      color: Colors.accent,
+    },
+    oneClickBtn: {
+      alignSelf: 'flex-start',
+      marginTop: 8,
+      paddingVertical: 10,
+      paddingHorizontal: 12,
+      gap: 2,
+    },
+    oneClickSub: {
+      fontSize: 11,
+      color: Colors.danger,
+      opacity: 0.85,
+      fontWeight: '500' as const,
+      marginTop: 2,
+    },
     section: {
       marginTop: 14,
       marginBottom: 6,

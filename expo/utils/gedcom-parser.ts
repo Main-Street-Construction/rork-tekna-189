@@ -852,9 +852,11 @@ function getSearchableNames(person: GedcomIndividual): {
 const MAX_SEARCH_RESULTS = 40;
 
 function normalizeSearchText(value: string): string {
+  // Avoid \p{L}/\p{N} — Hermes/JSC unicode property support is uneven and can
+  // throw, emptying all search results.
   return value
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s'-]/gu, ' ')
+    .replace(/[^a-z0-9\s'-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
