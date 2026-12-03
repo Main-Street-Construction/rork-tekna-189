@@ -34,5 +34,10 @@ module.exports = ({ config }) => {
   return {
     ...config,
     version: resolveMarketingVersion(config.version, profile),
+    // Never fetch EAS OTA updates — ship JS only inside native binaries.
+    updates: {
+      ...(config.updates || {}),
+      enabled: false,
+    },
   };
 };
