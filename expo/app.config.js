@@ -31,6 +31,15 @@ function resolveMarketingVersion(baseVersion, profile) {
 
 module.exports = ({ config }) => {
   const profile = process.env.EAS_BUILD_PROFILE;
+  const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL || '';
+  const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY || '';
+
+  if (process.env.EAS_BUILD === 'true') {
+    console.log(
+      `[app.config] Supabase env present: url=${Boolean(supabaseUrl)} key=${Boolean(supabaseAnonKey)} (profile=${profile || 'unknown'})`
+    );
+  }
+
   return {
     ...config,
     version: resolveMarketingVersion(config.version, profile),
@@ -38,6 +47,12 @@ module.exports = ({ config }) => {
     updates: {
       ...(config.updates || {}),
       enabled: false,
+    },
+    extra: {
+      ...(config.extra || {}),
+      // Bake into the binary so release builds don't depend only on Metro inlining.
+      supabaseUrl,
+      supabaseAnonKey,
     },
   };
 };

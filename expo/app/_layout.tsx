@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Stack, useRouter } from "expo-router";
-import { Platform, StatusBar } from "react-native";
+import { Platform, StatusBar, StyleSheet, Text, View } from "react-native";
 import * as SplashScreen from "expo-splash-screen";
 import React, { useEffect, useMemo, useState } from "react";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
@@ -15,6 +15,7 @@ import {
   addNotificationResponseListener,
   getLastNotificationResponse,
 } from "@/lib/push-notifications";
+import { isSupabaseConfigured } from "@/lib/supabase";
 
 if (Platform.OS !== "web") {
   void SplashScreen.preventAutoHideAsync().catch(() => {});
@@ -176,6 +177,24 @@ function OnboardingOverlay() {
   return <OnboardingTutorial onComplete={completeTutorial} />;
 }
 
+function MissingConfigScreen() {
+  useEffect(() => {
+    if (Platform.OS === "web") return;
+    void SplashScreen.hideAsync().catch(() => {});
+  }, []);
+
+  return (
+    <View style={styles.missingConfig}>
+      <Text style={styles.missingTitle}>Tekna needs configuration</Text>
+      <Text style={styles.missingBody}>
+        This release was built without Supabase credentials. Add
+        EXPO_PUBLIC_SUPABASE_URL and EXPO_PUBLIC_SUPABASE_ANON_KEY as EAS
+        environment variables for production/preview, then rebuild.
+      </Text>
+    </View>
+  );
+}
+
 function RootLayoutInner() {
   const [splashReady, setSplashReady] = useState<boolean>(Platform.OS === "web");
   const { onboardingChecked } = useOnboarding();
@@ -194,6 +213,10 @@ function RootLayoutInner() {
   // Never block the web shell on native splash APIs — that yields a blank page.
   if (Platform.OS !== "web" && (!onboardingChecked || !splashReady)) return null;
   if (Platform.OS === "web" && !onboardingChecked) return null;
+
+  if (!isSupabaseConfigured) {
+    return <MissingConfigScreen />;
+  }
 
   return (
     <ThemeProvider>
@@ -222,3 +245,23 @@ export default function RootLayout() {
     </QueryClientProvider>
   );
 }
+
+const styles = StyleSheet.create({
+  missingConfig: {
+    flex: 1,
+    justifyContent: "center",
+    paddingHorizontal: 28,
+    backgroundColor: "#F5F0EB",
+  },
+  missingTitle: {
+    fontSize: 22,
+    fontWeight: "700",
+    color: "#2C2A26",
+    marginBottom: 12,
+  },
+  missingBody: {
+    fontSize: 16,
+    lineHeight: 24,
+    color: "#5A564E",
+  },
+});
