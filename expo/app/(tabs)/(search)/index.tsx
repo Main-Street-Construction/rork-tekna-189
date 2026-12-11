@@ -5,6 +5,7 @@ import {
   StyleSheet,
   TextInput,
   FlatList,
+  Pressable,
   TouchableOpacity,
   Keyboard,
   ActivityIndicator,
@@ -155,19 +156,23 @@ function SearchScreenContent() {
     };
   }, []);
 
-  const handleClear = useCallback(() => {
-
-    setQuery('');
-    setResults([]);
-    setHasSearched(false);
+  const dismissKeyboard = useCallback(() => {
     Keyboard.dismiss();
     inputRef.current?.blur();
     setIsFocused(false);
   }, []);
 
+  const handleClear = useCallback(() => {
+    setQuery('');
+    setResults([]);
+    setHasSearched(false);
+    dismissKeyboard();
+  }, [dismissKeyboard]);
+
   const handlePersonPress = useCallback(
     (person: GedcomIndividual) => {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      dismissKeyboard();
       addEntry({
         type: 'search',
         query: query,
@@ -177,7 +182,7 @@ function SearchScreenContent() {
       });
       router.push(`/person/${person.id}`);
     },
-    [query, results.length, addEntry, router]
+    [query, results.length, addEntry, router, dismissKeyboard]
   );
 
   // Relationship labels on every autocomplete hit were freezing large trees
@@ -191,34 +196,34 @@ function SearchScreenContent() {
   const renderBody = () => {
     if (isLoading) {
       return (
-        <View style={styles.center}>
+        <Pressable style={styles.center} onPress={dismissKeyboard} accessible={false}>
           <ActivityIndicator size="large" color={Colors.accent} />
           <Text style={styles.centerMsg}>
             Initializing...
           </Text>
-        </View>
+        </Pressable>
       );
     }
 
     if (!hasData) {
       return (
-        <View style={styles.center}>
+        <Pressable style={styles.center} onPress={dismissKeyboard} accessible={false}>
           <View style={styles.iconCircle}>
             <TreePine size={36} color={Colors.accent} />
           </View>
           <Text style={styles.bigTitle}>No Family Tree Loaded</Text>
           <Text style={styles.desc}>Pull to refresh from the database in your Profile tab.</Text>
-        </View>
+        </Pressable>
       );
     }
 
     if (hasSearched && results.length === 0) {
       return (
-        <View style={styles.center}>
+        <Pressable style={styles.center} onPress={dismissKeyboard} accessible={false}>
           <Search size={32} color={Colors.textLight} />
           <Text style={styles.bigTitle}>No Results</Text>
-          <Text style={styles.desc}>No one found matching "{query}". Try a different name.</Text>
-        </View>
+          <Text style={styles.desc}>No one found matching &quot;{query}&quot;. Try a different name.</Text>
+        </Pressable>
       );
     }
 
@@ -231,36 +236,44 @@ function SearchScreenContent() {
           contentContainerStyle={styles.listContent}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
+          onScrollBeginDrag={dismissKeyboard}
           showsVerticalScrollIndicator={false}
           initialNumToRender={8}
           maxToRenderPerBatch={8}
           windowSize={5}
           removeClippedSubviews={Platform.OS !== 'web'}
           ListHeaderComponent={
-            <Text style={styles.resultCount}>
-              {results.length} result{results.length !== 1 ? 's' : ''}
-            </Text>
+            <Pressable onPress={dismissKeyboard} accessible={false}>
+              <Text style={styles.resultCount}>
+                {results.length} result{results.length !== 1 ? 's' : ''}
+              </Text>
+            </Pressable>
+          }
+          ListFooterComponent={
+            <Pressable style={styles.listFooterDismiss} onPress={dismissKeyboard} accessible={false} />
           }
         />
       );
     }
 
     return (
-      <View style={styles.center}>
+      <Pressable style={styles.center} onPress={dismissKeyboard} accessible={false}>
         <View style={styles.iconCircleSm}>
           <Search size={28} color={Colors.accent} />
         </View>
         <Text style={styles.bigTitle}>Find an Ancestor</Text>
         <Text style={styles.desc}>Tap the search bar above to search by first or last name.</Text>
-      </View>
+      </Pressable>
     );
   };
 
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
-      <Text style={styles.pageTitle}>Search</Text>
+      <Pressable onPress={dismissKeyboard} accessible={false}>
+        <Text style={styles.pageTitle}>Search</Text>
+      </Pressable>
 
-      <View style={styles.searchSection}>
+      <Pressable style={styles.searchSection} onPress={dismissKeyboard} accessible={false}>
         <View style={[styles.searchBarOuter, isFocused && styles.searchBarOuterFocused]}>
           <Search size={20} color={isFocused ? Colors.accent : Colors.textLight} />
           <TextInput
@@ -272,6 +285,7 @@ function SearchScreenContent() {
             onChangeText={handleSearch}
             onFocus={() => setIsFocused(true)}
             onBlur={() => setIsFocused(false)}
+            onSubmitEditing={dismissKeyboard}
             returnKeyType="search"
             autoCorrect={false}
             autoFocus={false}
@@ -346,7 +360,7 @@ function SearchScreenContent() {
             <Text style={styles.warningText}>No family data loaded</Text>
           </View>
         )}
-      </View>
+      </Pressable>
 
       {renderBody()}
     </View>
@@ -548,6 +562,11 @@ function createStyles(Colors: ColorPalette) {
   listContent: {
     paddingTop: 4,
     paddingBottom: 20,
+    flexGrow: 1,
+  },
+  listFooterDismiss: {
+    flexGrow: 1,
+    minHeight: 48,
   },
   resultCount: {
     fontSize: 13,
